@@ -1,0 +1,229 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+import config
+from agent import PPOAgent, choose_device
+from env import DroneEnv
+from train import (
+    collect_student_teacher_dataset,
+    collect_teacher_dataset,
+    curriculum_difficulty,
+    evaluate_agent,
+    evaluation_is_due,
+    evaluation_score,
+    load_pretrained_model,
+    should_render_episode,
+    teacher_regularization_coefficient,
+    train,
+)
+
+
+def test_ppo_update_is_finite_and_checkpoint_round_trips(tmp_path: Path) -> None:
+    env = DroneEnv(rendering=False, headless=True)
+    observation = env.reset(seed=43)
+    agent = PPOAgent(
+        observation_size=config.OBSERVATION_SIZE,
+        action_size=4,
+        hover_command=env.hover_command,
+        device="cpu",
+    )
+
+    for index in range(16):
+        action, action_info = agent.act(observation)
+        next_observation, reward, terminated, truncated, _ = env.step(action)
+        agent.store(observation, action_info, reward, terminated, truncated)
+        observation = next_observation
+        if terminated or truncated:
+            observation = env.reset(seed=43 + index)
+
+    metrics = agent.update(last_value=agent.value(observation))
+    assert metrics is not None
+    assert all(np.isfinite(value) for value in metrics.values())
+
+    checkpoint = tmp_path / "agent.pt"
+    agent.save(checkpoint)
+    restored = PPOAgent(
+        observation_size=config.OBSERVATION_SIZE,
+        action_size=4,
+        hover_command=env.hover_command,
+        device="cpu",
+    )
+    restored.load(checkpoint)
+    first, _ = agent.act(observation, deterministic=True)
+    second, _ = restored.act(observation, deterministic=True)
+    np.testing.assert_allclose(first, second)
+    env.close()
+
+
+def test_empty_update_and_invalid_observation_are_handled() -> None:
+    agent = PPOAgent(
+        observation_size=config.OBSERVATION_SIZE,
+        action_size=4,
+        hover_command=0.49,
+        device="cpu",
+    )
+    assert agent.update(last_value=0.0) is None
+    with np.testing.assert_raises(ValueError):
+        agent.act(np.zeros(18))
+    with np.testing.assert_raises(ValueError):
+        agent.act(np.full(config.OBSERVATION_SIZE, np.nan))
+
+
+def test_agent_stores_latent_controls_instead_of_mixed_motor_actions() -> None:
+    env = DroneEnv()
+    observation = env.reset(seed=43)
+    agent = PPOAgent(config.OBSERVATION_SIZE, 4, env.hover_command, "cpu")
+    motor_action, action_info = agent.act(observation, deterministic=True)
+    agent.store(observation, action_info, 1.0, False, False)
+    np.testing.assert_allclose(motor_action, np.full(4, env.hover_command), atol=1e-4)
+    np.testing.assert_allclose(
+        agent.buffer.actions[0],
+        np.zeros(4),
+        atol=1e-4,
+    )
+    env.close()
+
+
+def test_device_selection_uses_mps_for_normal_policy(monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    assert choose_device() == torch.device("mps")
+
+
+def test_device_selection_keeps_cuda_support(monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    assert choose_device() == torch.device("cuda")
+
+
+def test_deterministic_evaluation_reports_episode_metrics() -> None:
+    env = DroneEnv()
+    agent = PPOAgent(config.OBSERVATION_SIZE, 4, env.hover_command, "cpu")
+    metrics = evaluate_agent(agent, env, episodes=1, max_steps=2)
+    assert metrics["eval_episode_length"] == 2.0
+    assert metrics["eval_survival_rate"] == 1.0
+    assert metrics["eval_valid_gates_per_minute"] == 0.0
+    assert np.isfinite(metrics["eval_reward"])
+    env.close()
+
+
+def test_training_render_interval_is_counted_in_episodes() -> None:
+    assert should_render_episode(episode_index=0, enabled=True, every_n_episodes=10)
+    assert not should_render_episode(episode_index=1, enabled=True, every_n_episodes=10)
+    assert not should_render_episode(episode_index=9, enabled=True, every_n_episodes=10)
+    assert should_render_episode(episode_index=10, enabled=True, every_n_episodes=10)
+    assert not should_render_episode(episode_index=10, enabled=False, every_n_episodes=10)
+    with np.testing.assert_raises(ValueError):
+        should_render_episode(episode_index=0, enabled=True, every_n_episodes=0)
+
+
+def test_curriculum_and_teacher_dataset_are_deterministic() -> None:
+    assert curriculum_difficulty(0) == config.CURRICULUM_START_DIFFICULTY
+    assert curriculum_difficulty(config.CURRICULUM_EPISODES) == 1.0
+    assert teacher_regularization_coefficient(0) == config.TEACHER_REGULARIZATION_START
+    assert teacher_regularization_coefficient(config.TEACHER_REGULARIZATION_EPISODES) == 0.0
+    env = DroneEnv()
+    observations, targets = collect_teacher_dataset(env, episodes=2, steps_per_episode=3)
+    repeated_observations, repeated_targets = collect_teacher_dataset(
+        env, episodes=2, steps_per_episode=3
+    )
+    assert observations.shape == (6, config.OBSERVATION_SIZE)
+    assert targets.shape == (6, 4)
+    np.testing.assert_array_equal(observations, repeated_observations)
+    np.testing.assert_array_equal(targets, repeated_targets)
+    agent = PPOAgent(config.OBSERVATION_SIZE, 4, env.hover_command, "cpu")
+    student_observations, student_targets = collect_student_teacher_dataset(
+        agent, env, episodes=2, steps_per_episode=3
+    )
+    assert student_observations.shape == (6, config.OBSERVATION_SIZE)
+    assert student_targets.shape == (6, 4)
+    env.close()
+
+
+def test_best_checkpoint_score_prioritizes_gate_throughput() -> None:
+    fast = {
+        "eval_valid_gates_per_minute": 8.0,
+        "eval_mean_segment_seconds": 6.0,
+        "eval_invalid_crossings_per_minute": 1.0,
+        "eval_survival_rate": 1.0,
+        "eval_reward": 10.0,
+    }
+    slow_exploiter = {**fast, "eval_valid_gates_per_minute": 4.0, "eval_reward": 1_000.0}
+    assert evaluation_score(fast) > evaluation_score(slow_exploiter)
+
+
+def test_evaluation_can_be_disabled_independently_of_its_interval() -> None:
+    assert evaluation_is_due(episode_number=10, enabled=True, interval=10)
+    assert not evaluation_is_due(episode_number=9, enabled=True, interval=10)
+    assert not evaluation_is_due(episode_number=10, enabled=False, interval=10)
+
+
+def test_pretrained_model_loading_is_configurable(tmp_path: Path) -> None:
+    source = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    source.actor.mean_head.weight.data.fill_(0.125)
+    checkpoint = tmp_path / "pretrained.pt"
+    source.save(checkpoint)
+
+    initialized = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    assert load_pretrained_model(initialized, enabled=True, source=checkpoint)
+    np.testing.assert_allclose(
+        initialized.actor.mean_head.weight.detach().numpy(),
+        np.full_like(initialized.actor.mean_head.weight.detach().numpy(), 0.125),
+    )
+    assert not load_pretrained_model(initialized, enabled=False, source=tmp_path / "missing.pt")
+    with np.testing.assert_raises(FileNotFoundError):
+        load_pretrained_model(initialized, enabled=True, source=tmp_path / "missing.pt")
+
+
+def test_legacy_checkpoint_is_rejected_with_clear_message(tmp_path: Path) -> None:
+    checkpoint = tmp_path / "legacy.pt"
+    torch.save({"actor": {}}, checkpoint)
+    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    with pytest.raises(ValueError, match="incompatible checkpoint format"):
+        agent.load(checkpoint)
+
+
+def test_training_entrypoint_runs_a_tiny_episode(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import train as train_module
+
+    monkeypatch.setattr(config, "MAX_EPISODE_STEPS", 2)
+    monkeypatch.setattr(config, "ROLLOUT_STEPS", 2)
+    monkeypatch.setattr(config, "PPO_EPOCHS", 1)
+    monkeypatch.setattr(config, "PPO_MINIBATCH_SIZE", 2)
+    monkeypatch.setattr(config, "SAVE_INTERVAL", 1)
+    monkeypatch.setattr(config, "PLOT_INTERVAL", 1)
+    monkeypatch.setattr(config, "EVAL_INTERVAL", 1)
+    monkeypatch.setattr(config, "EVAL_EPISODES", 1)
+    monkeypatch.setattr(config, "EVAL_ENABLED", True)
+    monkeypatch.setattr(config, "CHECKPOINT_PATH", tmp_path / "tiny.pt")
+    monkeypatch.setattr(config, "BEST_CHECKPOINT_PATH", tmp_path / "tiny_best.pt")
+    monkeypatch.setattr(config, "VISUALIZATION_DIR", tmp_path / "plots")
+    monkeypatch.setattr(config, "LOAD_MODEL", False)
+    monkeypatch.setattr(config, "PRETRAIN_ENABLED", False)
+    monkeypatch.setattr(config, "RENDER_TRAINING", False)
+    monkeypatch.setattr(train_module, "choose_device", lambda: train_module.torch.device("cpu"))
+    train(episodes=1)
+    assert (tmp_path / "tiny.pt").exists()
+    assert (tmp_path / "tiny_best.pt").exists()
+    assert (tmp_path / "plots" / "training_metrics.png").exists()
+    assert (tmp_path / "plots" / "training_metrics.json").exists()
+    restored_env = DroneEnv()
+    restored = PPOAgent(config.OBSERVATION_SIZE, 4, restored_env.hover_command, "cpu")
+    restored.load(tmp_path / "tiny.pt")
+    checkpoint = torch.load(tmp_path / "tiny.pt", map_location="cpu", weights_only=False)
+    assert checkpoint["format_version"] == 4
+    forbidden_state = {
+        "actor_optimizer",
+        "critic_optimizer",
+        "training_state",
+        "numpy_rng_state",
+        "torch_rng_state",
+    }
+    assert forbidden_state.isdisjoint(checkpoint)
+    restored_env.close()

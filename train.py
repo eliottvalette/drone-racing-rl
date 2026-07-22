@@ -1,0 +1,389 @@
+"""Executable orchestration for reproducible drone PPO training."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+import config
+from agent import PPOAgent, choose_device
+from controller import racing_latent_action
+from env import DroneEnv
+from physics_env.control import mix_control_actions
+from visualization import DataCollector
+
+
+def curriculum_difficulty(episode: int) -> float:
+    """Grow reset perturbations from the easy distribution to the full task."""
+    if config.CURRICULUM_EPISODES <= 0:
+        return 1.0
+    progress = min(max(episode / config.CURRICULUM_EPISODES, 0.0), 1.0)
+    return (
+        config.CURRICULUM_START_DIFFICULTY + (1.0 - config.CURRICULUM_START_DIFFICULTY) * progress
+    )
+
+
+def teacher_regularization_coefficient(episode: int) -> float:
+    if config.TEACHER_REGULARIZATION_EPISODES <= 0:
+        return 0.0
+    progress = min(max(episode / config.TEACHER_REGULARIZATION_EPISODES, 0.0), 1.0)
+    return config.TEACHER_REGULARIZATION_START * (1.0 - progress)
+
+
+def collect_teacher_dataset(
+    env: DroneEnv,
+    episodes: int,
+    steps_per_episode: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Collect deterministic expert trajectories for supervised initialization."""
+    if episodes < 1 or steps_per_episode < 1:
+        raise ValueError("Teacher dataset dimensions must be positive")
+    observations: list[np.ndarray] = []
+    targets: list[np.ndarray] = []
+    for episode in range(episodes):
+        observation = env.reset(
+            seed=config.SEED + 200_000 + episode,
+            randomize=True,
+            difficulty=1.0,
+        )
+        for _ in range(steps_per_episode):
+            latent_action = racing_latent_action(observation, env.hover_command)
+            observations.append(observation.copy())
+            targets.append(latent_action.copy())
+            motor_action = mix_control_actions(
+                torch.as_tensor(latent_action).unsqueeze(0),
+                env.hover_command,
+                config.MAX_COLLECTIVE_ADJUSTMENT,
+                config.MAX_DIFFERENTIAL_THRUST,
+            ).squeeze(0)
+            observation, _, terminated, truncated, _ = env.step(motor_action.numpy())
+            if terminated or truncated:
+                break
+    return np.asarray(observations, dtype=np.float32), np.asarray(targets, dtype=np.float32)
+
+
+def collect_student_teacher_dataset(
+    agent: PPOAgent,
+    env: DroneEnv,
+    episodes: int,
+    steps_per_episode: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Label states visited by the current deterministic student with the teacher."""
+    if episodes < 1 or steps_per_episode < 1:
+        raise ValueError("DAgger dataset dimensions must be positive")
+    observations: list[np.ndarray] = []
+    targets: list[np.ndarray] = []
+    for episode in range(episodes):
+        observation = env.reset(
+            seed=config.SEED + 300_000 + episode,
+            randomize=True,
+            difficulty=1.0,
+        )
+        for step in range(steps_per_episode):
+            observations.append(observation.copy())
+            targets.append(racing_latent_action(observation, env.hover_command))
+            motor_action, _ = agent.act(observation, deterministic=True)
+            observation, _, terminated, truncated, _ = env.step(motor_action)
+            if terminated or truncated:
+                observation = env.reset(
+                    seed=config.SEED + 400_000 + episode * steps_per_episode + step,
+                    randomize=True,
+                    difficulty=1.0,
+                )
+    return np.asarray(observations, dtype=np.float32), np.asarray(targets, dtype=np.float32)
+
+
+def evaluate_agent(
+    agent: PPOAgent,
+    env: DroneEnv,
+    episodes: int | None = None,
+    max_steps: int | None = None,
+) -> dict[str, float]:
+    """Evaluate deterministic recovery on a fixed suite of perturbed resets."""
+    episode_count = config.EVAL_EPISODES if episodes is None else episodes
+    step_limit = int(config.EVAL_SECONDS * config.CONTROL_HZ) if max_steps is None else max_steps
+    if episode_count < 1:
+        raise ValueError("Evaluation requires at least one episode")
+    rewards: list[float] = []
+    lengths: list[float] = []
+    gate_rates: list[float] = []
+    invalid_rates: list[float] = []
+    lap_counts: list[float] = []
+    segment_times: list[float] = []
+    survivors = 0
+    for episode in range(episode_count):
+        observation = env.reset(
+            seed=config.EVAL_SEED + episode,
+            randomize=True,
+            difficulty=1.0,
+        )
+        total_reward = 0.0
+        terminated = False
+        episode_length = 0
+        info: dict[str, object] = {}
+        for _ in range(step_limit):
+            action, _ = agent.act(observation, deterministic=True)
+            observation, reward, terminated, truncated, info = env.step(action)
+            total_reward += reward
+            episode_length += 1
+            if terminated or truncated:
+                break
+        survived = not terminated
+        evaluation_minutes = (step_limit / config.CONTROL_HZ) / 60.0
+        rewards.append(total_reward)
+        lengths.append(float(episode_length))
+        gate_rates.append(float(info["valid_crossings"]) / evaluation_minutes)
+        invalid_rates.append(float(info["invalid_crossings"]) / evaluation_minutes)
+        lap_counts.append(float(info["laps"]))
+        segment_times.extend(env.course.segment_times)
+        survivors += int(survived)
+    return {
+        "eval_reward": float(np.mean(rewards)),
+        "eval_episode_length": float(np.mean(lengths)),
+        "eval_survival_rate": float(survivors / episode_count),
+        "eval_valid_gates_per_minute": float(np.mean(gate_rates)),
+        "eval_invalid_crossings_per_minute": float(np.mean(invalid_rates)),
+        "eval_laps": float(np.mean(lap_counts)),
+        "eval_mean_segment_seconds": float(
+            np.mean(segment_times) if segment_times else step_limit / config.CONTROL_HZ
+        ),
+    }
+
+
+def evaluation_score(metrics: dict[str, float]) -> tuple[float, ...]:
+    """Rank race throughput before secondary safety and shaping metrics."""
+    return (
+        metrics["eval_valid_gates_per_minute"],
+        -metrics["eval_mean_segment_seconds"],
+        -metrics["eval_invalid_crossings_per_minute"],
+        metrics["eval_survival_rate"],
+        metrics["eval_reward"],
+    )
+
+
+def evaluation_is_due(episode_number: int, enabled: bool, interval: int) -> bool:
+    if not enabled:
+        return False
+    if interval < 1:
+        raise ValueError("evaluation interval must be at least 1")
+    return episode_number % interval == 0
+
+
+def should_render_episode(
+    episode_index: int,
+    enabled: bool,
+    every_n_episodes: int,
+) -> bool:
+    """Render the first episode, then one complete episode per interval."""
+    if every_n_episodes < 1:
+        raise ValueError("every_n_episodes must be at least 1")
+    return enabled and episode_index % every_n_episodes == 0
+
+
+def load_pretrained_model(
+    agent: PPOAgent,
+    enabled: bool,
+    source: Path,
+) -> bool:
+    if not enabled:
+        return False
+    if not source.is_file():
+        raise FileNotFoundError(f"Pretrained model not found: {source}")
+    agent.load(source)
+    return True
+
+
+def train(episodes: int = config.TRAIN_EPISODES) -> None:
+    np.random.seed(config.SEED)
+    torch.manual_seed(config.SEED)
+    env = DroneEnv(rendering=config.RENDER_TRAINING, headless=not config.RENDER_TRAINING)
+    eval_env = DroneEnv(
+        rendering=False,
+        headless=True,
+        max_episode_steps=int(config.EVAL_SECONDS * config.CONTROL_HZ),
+    )
+    device = choose_device()
+    agent = PPOAgent(
+        config.OBSERVATION_SIZE,
+        config.ACTION_SIZE,
+        env.hover_command,
+        device,
+    )
+    pretrained_loaded = load_pretrained_model(
+        agent,
+        config.LOAD_MODEL,
+        config.LOAD_MODEL_PATH,
+    )
+    collector = DataCollector(config.VISUALIZATION_DIR)
+    if pretrained_loaded:
+        print(f"loaded_pretrained_model_from={config.LOAD_MODEL_PATH} training_starts_at=0")
+
+    if config.PRETRAIN_ENABLED:
+        teacher_observations, teacher_targets = collect_teacher_dataset(
+            env,
+            config.PRETRAIN_EPISODES,
+            config.PRETRAIN_STEPS_PER_EPISODE,
+        )
+        if not pretrained_loaded:
+            pretrain_metrics = agent.pretrain(
+                teacher_observations,
+                teacher_targets,
+                epochs=config.PRETRAIN_EPOCHS,
+                learning_rate=config.PRETRAIN_LEARNING_RATE,
+            )
+            collector.add(**pretrain_metrics)
+            print(
+                f"pretrain_samples={len(teacher_observations)} "
+                f"pretrain_loss={pretrain_metrics['pretrain_loss']:.6f}"
+            )
+            replay_observations = teacher_observations
+            replay_targets = teacher_targets
+            for dagger_round in range(config.PRETRAIN_DAGGER_ROUNDS):
+                student_observations, student_targets = collect_student_teacher_dataset(
+                    agent,
+                    env,
+                    config.PRETRAIN_DAGGER_EPISODES,
+                    config.PRETRAIN_DAGGER_STEPS,
+                )
+                replay_observations = np.concatenate((replay_observations, student_observations))
+                replay_targets = np.concatenate((replay_targets, student_targets))
+                pretrain_metrics = agent.pretrain(
+                    replay_observations,
+                    replay_targets,
+                    epochs=config.PRETRAIN_DAGGER_EPOCHS,
+                    learning_rate=config.PRETRAIN_LEARNING_RATE,
+                )
+                collector.add(**pretrain_metrics)
+                print(
+                    f"dagger_round={dagger_round + 1}/{config.PRETRAIN_DAGGER_ROUNDS} "
+                    f"samples={len(replay_observations)} "
+                    f"loss={pretrain_metrics['pretrain_loss']:.6f}"
+                )
+        else:
+            agent.set_reference_dataset(teacher_observations, teacher_targets)
+
+    best_evaluation_score: tuple[float, ...] | None = None
+    if config.EVAL_ENABLED:
+        initial_evaluation = evaluate_agent(agent, eval_env)
+        collector.add(**initial_evaluation)
+        if pretrained_loaded and config.BEST_CHECKPOINT_PATH.is_file():
+            best_agent = PPOAgent(
+                config.OBSERVATION_SIZE,
+                config.ACTION_SIZE,
+                env.hover_command,
+                device,
+            )
+            best_agent.load(config.BEST_CHECKPOINT_PATH)
+            best_evaluation_score = evaluation_score(evaluate_agent(best_agent, eval_env))
+        else:
+            best_evaluation_score = evaluation_score(initial_evaluation)
+            agent.save(config.BEST_CHECKPOINT_PATH)
+        print(
+            f"baseline_eval_reward={initial_evaluation['eval_reward']:.2f} "
+            f"gates_per_min={initial_evaluation['eval_valid_gates_per_minute']:.2f}"
+        )
+    else:
+        print("evaluation_disabled")
+
+    next_episode = 0
+    try:
+        for episode in range(episodes):
+            difficulty = curriculum_difficulty(episode)
+            teacher_coefficient = teacher_regularization_coefficient(episode)
+            render_episode = should_render_episode(
+                episode,
+                config.RENDER_TRAINING,
+                config.RENDER_EVERY_N_EPISODES,
+            )
+            observation = env.reset(
+                seed=config.SEED + episode,
+                randomize=True,
+                difficulty=difficulty,
+            )
+            episode_reward = 0.0
+            episode_length = 0
+            update_metrics: dict[str, float] = {}
+            for _ in range(config.MAX_EPISODE_STEPS):
+                action, action_info = agent.act(observation)
+                next_observation, reward, terminated, truncated, info = env.step(action)
+                agent.store(
+                    observation,
+                    action_info,
+                    reward,
+                    terminated,
+                    truncated,
+                    reference_action=racing_latent_action(observation, env.hover_command),
+                )
+                episode_reward += reward
+                episode_length += 1
+                if len(agent.buffer) >= config.ROLLOUT_STEPS or terminated or truncated:
+                    bootstrap = 0.0 if terminated else agent.value(next_observation)
+                    update_metrics = agent.update(bootstrap, teacher_coefficient) or {}
+                    if update_metrics:
+                        collector.add(**update_metrics)
+                if render_episode:
+                    env.render(auto_track=config.TRAIN_CAMERA_AUTO_TRACK)
+                observation = next_observation
+                if terminated or truncated:
+                    break
+
+            collector.add(
+                episode_reward=episode_reward,
+                episode_length=float(episode_length),
+                final_position_error=float(
+                    np.linalg.norm(env.course.target_gate.center - np.asarray(info["position"]))
+                ),
+                final_upright=float(info["upright"]),
+                curriculum_difficulty=difficulty,
+                valid_crossings=float(info["valid_crossings"]),
+                invalid_crossings=float(info["invalid_crossings"]),
+                laps=float(info["laps"]),
+                teacher_coefficient=teacher_coefficient,
+            )
+            next_episode = episode + 1
+            evaluation: dict[str, float] | None = None
+            if evaluation_is_due(
+                next_episode,
+                config.EVAL_ENABLED,
+                config.EVAL_INTERVAL,
+            ):
+                evaluation = evaluate_agent(agent, eval_env)
+                collector.add(**evaluation)
+                if (
+                    best_evaluation_score is None
+                    or evaluation_score(evaluation) > best_evaluation_score
+                ):
+                    best_evaluation_score = evaluation_score(evaluation)
+                    agent.save(config.BEST_CHECKPOINT_PATH)
+            print(
+                f"episode={next_episode:04d}/{episodes} reward={episode_reward:9.2f} "
+                f"steps={episode_length:4d} difficulty={difficulty:.2f} "
+                f"gates={info['valid_crossings']} laps={info['laps']} "
+                f"invalid={info['invalid_crossings']} reason={info['done_reason']}"
+            )
+            if evaluation is not None:
+                print(
+                    f"  eval_reward={evaluation['eval_reward']:.2f} "
+                    f"gates_per_min={evaluation['eval_valid_gates_per_minute']:.2f} "
+                    f"segment={evaluation['eval_mean_segment_seconds']:.2f}s "
+                    f"invalid_per_min={evaluation['eval_invalid_crossings_per_minute']:.2f}"
+                )
+            if next_episode % config.PLOT_INTERVAL == 0:
+                collector.save()
+            if next_episode % config.SAVE_INTERVAL == 0:
+                agent.save(config.CHECKPOINT_PATH)
+        agent.save(config.CHECKPOINT_PATH)
+        collector.save()
+    except KeyboardInterrupt:
+        agent.save(config.CHECKPOINT_PATH)
+        collector.save()
+        print("training interrupted; latest checkpoint saved")
+    finally:
+        env.close()
+        eval_env.close()
+
+
+if __name__ == "__main__":
+    train()
