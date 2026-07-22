@@ -13,9 +13,8 @@ from torch import Tensor
 
 import config
 from model import DroneActor, DroneCritic
-from physics_env.control import mix_control_actions
 
-CHECKPOINT_FORMAT_VERSION = 4
+CHECKPOINT_FORMAT_VERSION = 5
 CHECKPOINT_CONFIG_KEYS = (
     "GAMMA",
     "GAE_LAMBDA",
@@ -35,15 +34,15 @@ CHECKPOINT_CONFIG_KEYS = (
     "OBSERVATION_POSITION_SCALE",
     "OBSERVATION_LINEAR_SPEED_SCALE",
     "OBSERVATION_ANGULAR_SPEED_SCALE",
-    "MAX_COLLECTIVE_ADJUSTMENT",
-    "MAX_DIFFERENTIAL_THRUST",
+    "TEACHER_MAX_COLLECTIVE_ADJUSTMENT",
+    "TEACHER_MAX_DIFFERENTIAL_THRUST",
 )
 
 
 @dataclass
 class RolloutBuffer:
     observations: list[NDArray[np.float32]] = field(default_factory=list)
-    actions: list[NDArray[np.float32]] = field(default_factory=list)
+    action_logits: list[NDArray[np.float32]] = field(default_factory=list)
     log_probabilities: list[float] = field(default_factory=list)
     values: list[float] = field(default_factory=list)
     rewards: list[float] = field(default_factory=list)
@@ -56,7 +55,7 @@ class RolloutBuffer:
 
     def clear(self) -> None:
         self.observations.clear()
-        self.actions.clear()
+        self.action_logits.clear()
         self.log_probabilities.clear()
         self.values.clear()
         self.rewards.clear()
@@ -94,7 +93,7 @@ def _training_config_snapshot() -> dict[str, float | int]:
 
 
 class PPOAgent:
-    """Continuous on-policy PPO over four latent flight-control residuals."""
+    """Continuous on-policy PPO commanding four physical motors directly."""
 
     def __init__(
         self,
@@ -108,9 +107,12 @@ class PPOAgent:
         self.action_size = action_size
         self.hover_command = hover_command
         self.device = torch.device(device)
-        self.actor = DroneActor(observation_size, action_size, config.MODEL_HIDDEN_SIZE).to(
-            self.device
-        )
+        self.actor = DroneActor(
+            observation_size,
+            action_size,
+            config.MODEL_HIDDEN_SIZE,
+            initial_motor_command=hover_command,
+        ).to(self.device)
         self.critic = DroneCritic(observation_size, config.MODEL_HIDDEN_SIZE).to(self.device)
         actor_learning_rate = (
             config.ACTOR_LEARNING_RATE if learning_rate is None else learning_rate
@@ -143,23 +145,18 @@ class PPOAgent:
     ) -> tuple[NDArray[np.float32], dict[str, float | NDArray[np.float32]]]:
         observation_tensor = self._observation_tensor(observation)
         with torch.no_grad():
-            distribution = self.actor.distribution(observation_tensor)
-            latent_action = (
-                self.actor.deterministic(observation_tensor)
+            distribution = self.actor.latent_distribution(observation_tensor)
+            action_logits = (
+                self.actor.latent_mean(observation_tensor)
                 if deterministic
                 else distribution.sample()
             )
-            motor_action = mix_control_actions(
-                latent_action,
-                hover_command=self.hover_command,
-                collective_scale=config.MAX_COLLECTIVE_ADJUSTMENT,
-                differential_scale=config.MAX_DIFFERENTIAL_THRUST,
-            )
-            log_probability = distribution.log_prob(latent_action)
+            motor_action = torch.sigmoid(action_logits)
+            log_probability = distribution.log_prob(action_logits)
             value = self.critic(observation_tensor)
             entropy = distribution.entropy()
         return motor_action.squeeze(0).cpu().numpy().astype(np.float32), {
-            "policy_action": latent_action.squeeze(0).cpu().numpy().astype(np.float32),
+            "policy_logits": action_logits.squeeze(0).cpu().numpy().astype(np.float32),
             "log_probability": float(log_probability.item()),
             "value": float(value.item()),
             "entropy": float(entropy.item()),
@@ -229,10 +226,10 @@ class PPOAgent:
         reference_action: NDArray[np.floating] | None = None,
     ) -> None:
         self.buffer.observations.append(np.asarray(observation, dtype=np.float32).copy())
-        latent_action = np.asarray(action_info["policy_action"], dtype=np.float32)
-        if latent_action.shape != (self.action_size,):
-            raise ValueError(f"Policy action must have shape ({self.action_size},)")
-        self.buffer.actions.append(latent_action.copy())
+        action_logits = np.asarray(action_info["policy_logits"], dtype=np.float32)
+        if action_logits.shape != (self.action_size,):
+            raise ValueError(f"Policy logits must have shape ({self.action_size},)")
+        self.buffer.action_logits.append(action_logits.copy())
         self.buffer.log_probabilities.append(float(action_info["log_probability"]))
         self.buffer.values.append(float(action_info["value"]))
         self.buffer.rewards.append(float(reward) * config.REWARD_SCALE)
@@ -280,7 +277,9 @@ class PPOAgent:
             return None
         advantages, returns = self._advantages_and_returns(last_value)
         observations = torch.as_tensor(np.asarray(self.buffer.observations), device=self.device)
-        actions = torch.as_tensor(np.asarray(self.buffer.actions), device=self.device)
+        action_logits = torch.as_tensor(
+            np.asarray(self.buffer.action_logits), device=self.device
+        )
         old_log_probabilities = torch.as_tensor(
             self.buffer.log_probabilities, dtype=torch.float32, device=self.device
         )
@@ -308,8 +307,8 @@ class PPOAgent:
             permutation = torch.randperm(rollout_length, device=self.device)
             for start in range(0, rollout_length, minibatch_size):
                 indices = permutation[start : start + minibatch_size]
-                distribution = self.actor.distribution(observations[indices])
-                log_probabilities = distribution.log_prob(actions[indices])
+                distribution = self.actor.latent_distribution(observations[indices])
+                log_probabilities = distribution.log_prob(action_logits[indices])
                 ratios = torch.exp(log_probabilities - old_log_probabilities[indices])
                 unclipped = ratios * advantages_tensor[indices]
                 clipped = (
@@ -347,9 +346,9 @@ class PPOAgent:
 
                 with torch.no_grad():
                     if train_actor:
-                        updated_log_probabilities = self.actor.distribution(
+                        updated_log_probabilities = self.actor.latent_distribution(
                             observations[indices]
-                        ).log_prob(actions[indices])
+                        ).log_prob(action_logits[indices])
                         approximate_kl = approximate_kl_divergence(
                             old_log_probabilities[indices],
                             updated_log_probabilities,
@@ -394,6 +393,7 @@ class PPOAgent:
                     "action_size": self.action_size,
                     "hover_command": self.hover_command,
                     "hidden_size": config.MODEL_HIDDEN_SIZE,
+                    "action_semantics": "direct_motor_thrust",
                 },
                 "training_config": _training_config_snapshot(),
             },
@@ -409,6 +409,7 @@ class PPOAgent:
             "action_size": self.action_size,
             "hover_command": self.hover_command,
             "hidden_size": config.MODEL_HIDDEN_SIZE,
+            "action_semantics": "direct_motor_thrust",
         }
         if checkpoint.get("agent_spec") != expected_spec:
             raise ValueError(f"checkpoint agent specification does not match: {source}")
@@ -438,16 +439,10 @@ class DronePolicyPlayer:
         self,
         actor: DroneActor,
         observation_size: int,
-        hover_command: float,
-        collective_scale: float,
-        differential_scale: float,
         device: str | torch.device = "cpu",
     ) -> None:
         self.actor = actor
         self.observation_size = observation_size
-        self.hover_command = hover_command
-        self.collective_scale = collective_scale
-        self.differential_scale = differential_scale
         self.device = torch.device(device)
         self.actor.to(self.device).eval()
 
@@ -458,20 +453,20 @@ class DronePolicyPlayer:
         observation_size: int,
         action_size: int,
         hover_command: float,
-        collective_scale: float,
-        differential_scale: float,
         device: str | torch.device = "cpu",
     ) -> DronePolicyPlayer:
         checkpoint = torch.load(source, map_location=device, weights_only=False)
         _validate_checkpoint(checkpoint, source)
-        actor = DroneActor(observation_size, action_size, config.MODEL_HIDDEN_SIZE)
+        actor = DroneActor(
+            observation_size,
+            action_size,
+            config.MODEL_HIDDEN_SIZE,
+            initial_motor_command=hover_command,
+        )
         actor.load_state_dict(checkpoint["actor"])
         return cls(
             actor,
             observation_size,
-            hover_command,
-            collective_scale,
-            differential_scale,
             device,
         )
 
@@ -485,11 +480,5 @@ class DronePolicyPlayer:
             raise ValueError("Observation must be finite")
         observation_tensor = torch.as_tensor(array, device=self.device).unsqueeze(0)
         with torch.no_grad():
-            latent_action = self.actor.deterministic(observation_tensor)
-            action = mix_control_actions(
-                latent_action,
-                self.hover_command,
-                self.collective_scale,
-                self.differential_scale,
-            )
+            action = self.actor.deterministic(observation_tensor)
         return action.squeeze(0).cpu().numpy().astype(np.float32)

@@ -9,9 +9,8 @@ import torch
 
 import config
 from agent import PPOAgent, choose_device
-from controller import racing_latent_action
+from controller import racing_motor_action
 from env import DroneEnv
-from physics_env.control import mix_control_actions
 from visualization import DataCollector
 
 
@@ -49,16 +48,10 @@ def collect_teacher_dataset(
             difficulty=1.0,
         )
         for _ in range(steps_per_episode):
-            latent_action = racing_latent_action(observation, env.hover_command)
+            motor_action = racing_motor_action(observation, env.hover_command)
             observations.append(observation.copy())
-            targets.append(latent_action.copy())
-            motor_action = mix_control_actions(
-                torch.as_tensor(latent_action).unsqueeze(0),
-                env.hover_command,
-                config.MAX_COLLECTIVE_ADJUSTMENT,
-                config.MAX_DIFFERENTIAL_THRUST,
-            ).squeeze(0)
-            observation, _, terminated, truncated, _ = env.step(motor_action.numpy())
+            targets.append(motor_action.copy())
+            observation, _, terminated, truncated, _ = env.step(motor_action)
             if terminated or truncated:
                 break
     return np.asarray(observations, dtype=np.float32), np.asarray(targets, dtype=np.float32)
@@ -83,7 +76,7 @@ def collect_student_teacher_dataset(
         )
         for step in range(steps_per_episode):
             observations.append(observation.copy())
-            targets.append(racing_latent_action(observation, env.hover_command))
+            targets.append(racing_motor_action(observation, env.hover_command))
             motor_action, _ = agent.act(observation, deterministic=True)
             observation, _, terminated, truncated, _ = env.step(motor_action)
             if terminated or truncated:
@@ -287,7 +280,8 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
     try:
         for episode in range(episodes):
             difficulty = curriculum_difficulty(episode)
-            teacher_coefficient = teacher_regularization_coefficient(episode)
+            actor_training_episode = max(0, episode - config.CRITIC_WARMUP_EPISODES)
+            teacher_coefficient = teacher_regularization_coefficient(actor_training_episode)
             render_episode = should_render_episode(
                 episode,
                 config.RENDER_TRAINING,
@@ -310,7 +304,7 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                     reward,
                     terminated,
                     truncated,
-                    reference_action=racing_latent_action(observation, env.hover_command),
+                    reference_action=racing_motor_action(observation, env.hover_command),
                 )
                 episode_reward += reward
                 episode_length += 1

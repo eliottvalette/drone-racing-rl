@@ -8,11 +8,11 @@ from numpy.typing import NDArray
 import config
 
 
-def racing_latent_action(
+def racing_motor_action(
     observation: NDArray[np.floating],
     hover_command: float,
 ) -> NDArray[np.float32]:
-    """Return a direction-aware racing command from the public observation."""
+    """Return four direction-aware physical motor targets in ``[0, 1]``."""
     state = np.asarray(observation, dtype=np.float64)
     if state.shape != (config.OBSERVATION_SIZE,) or not np.all(np.isfinite(state)):
         raise ValueError(f"Expected a finite ({config.OBSERVATION_SIZE},) observation")
@@ -44,16 +44,36 @@ def racing_latent_action(
         - config.TEACHER_ANGULAR_VELOCITY_GAIN * local_angular_velocity
     )
 
-    collective_ratio = (collective - hover_command) / config.MAX_COLLECTIVE_ADJUSTMENT
+    collective_ratio = (
+        collective - hover_command
+    ) / config.TEACHER_MAX_COLLECTIVE_ADJUSTMENT
     torque_gain = 4.0 * config.ARM_OFFSET * config.MAX_THRUST
     yaw_gain = 4.0 * config.YAW_TORQUE_COEFFICIENT * config.MAX_THRUST
     bounded_axes = np.array(
         [
             collective_ratio,
-            desired_torque_body[0] / torque_gain / config.MAX_DIFFERENTIAL_THRUST,
-            desired_torque_body[2] / torque_gain / config.MAX_DIFFERENTIAL_THRUST,
-            desired_torque_body[1] / yaw_gain / config.MAX_DIFFERENTIAL_THRUST,
+            desired_torque_body[0] / torque_gain / config.TEACHER_MAX_DIFFERENTIAL_THRUST,
+            desired_torque_body[2] / torque_gain / config.TEACHER_MAX_DIFFERENTIAL_THRUST,
+            desired_torque_body[1] / yaw_gain / config.TEACHER_MAX_DIFFERENTIAL_THRUST,
         ],
         dtype=np.float64,
     )
-    return np.arctanh(np.clip(bounded_axes, -0.95, 0.95)).astype(np.float32)
+    collective_offset, pitch, roll, yaw = np.clip(bounded_axes, -0.95, 0.95) * np.array(
+        [
+            config.TEACHER_MAX_COLLECTIVE_ADJUSTMENT,
+            config.TEACHER_MAX_DIFFERENTIAL_THRUST,
+            config.TEACHER_MAX_DIFFERENTIAL_THRUST,
+            config.TEACHER_MAX_DIFFERENTIAL_THRUST,
+        ]
+    )
+    collective_target = hover_command + collective_offset
+    motors = np.array(
+        [
+            collective_target - pitch - roll + yaw,
+            collective_target - pitch + roll - yaw,
+            collective_target + pitch + roll + yaw,
+            collective_target + pitch - roll - yaw,
+        ],
+        dtype=np.float64,
+    )
+    return np.clip(motors, 0.0, 1.0).astype(np.float32)

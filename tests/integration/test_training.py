@@ -72,7 +72,7 @@ def test_empty_update_and_invalid_observation_are_handled() -> None:
         agent.act(np.full(config.OBSERVATION_SIZE, np.nan))
 
 
-def test_agent_stores_latent_controls_instead_of_mixed_motor_actions() -> None:
+def test_agent_outputs_direct_motor_targets_and_stores_only_internal_logits() -> None:
     env = DroneEnv()
     observation = env.reset(seed=43)
     agent = PPOAgent(config.OBSERVATION_SIZE, 4, env.hover_command, "cpu")
@@ -80,8 +80,8 @@ def test_agent_stores_latent_controls_instead_of_mixed_motor_actions() -> None:
     agent.store(observation, action_info, 1.0, False, False)
     np.testing.assert_allclose(motor_action, np.full(4, env.hover_command), atol=1e-4)
     np.testing.assert_allclose(
-        agent.buffer.actions[0],
-        np.zeros(4),
+        agent.buffer.action_logits[0],
+        np.full(4, np.log(env.hover_command / (1.0 - env.hover_command))),
         atol=1e-4,
     )
     env.close()
@@ -217,7 +217,7 @@ def test_training_entrypoint_runs_a_tiny_episode(
     restored = PPOAgent(config.OBSERVATION_SIZE, 4, restored_env.hover_command, "cpu")
     restored.load(tmp_path / "tiny.pt")
     checkpoint = torch.load(tmp_path / "tiny.pt", map_location="cpu", weights_only=False)
-    assert checkpoint["format_version"] == 4
+    assert checkpoint["format_version"] == 5
     forbidden_state = {
         "actor_optimizer",
         "critic_optimizer",

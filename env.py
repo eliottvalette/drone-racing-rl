@@ -546,8 +546,6 @@ def main() -> None:
         observation_size=config.OBSERVATION_SIZE,
         action_size=config.ACTION_SIZE,
         hover_command=env.hover_command,
-        collective_scale=config.MAX_COLLECTIVE_ADJUSTMENT,
-        differential_scale=config.MAX_DIFFERENTIAL_THRUST,
     )
     env.play_policy(policy)
 

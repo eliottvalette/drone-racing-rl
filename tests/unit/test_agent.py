@@ -27,8 +27,6 @@ def test_policy_player_loads_versioned_checkpoint(tmp_path: Path) -> None:
         observation_size=config.OBSERVATION_SIZE,
         action_size=4,
         hover_command=hover_command,
-        collective_scale=0.25,
-        differential_scale=0.12,
     )
 
     action = player.act(np.zeros(config.OBSERVATION_SIZE, dtype=np.float32))
@@ -41,13 +39,18 @@ def test_policy_player_loads_versioned_checkpoint(tmp_path: Path) -> None:
 def test_supervised_pretraining_reduces_teacher_action_error() -> None:
     rng = np.random.default_rng(7)
     observations = rng.normal(size=(64, config.OBSERVATION_SIZE)).astype(np.float32)
-    targets = np.column_stack(
-        (
-            observations[:, 0] * -0.3,
-            observations[:, 6] * 0.2,
-            observations[:, 8] * -0.2,
-            observations[:, 12] * -0.1,
-        )
+    targets = np.clip(
+        0.5
+        + np.column_stack(
+            (
+                observations[:, 0] * -0.1,
+                observations[:, 6] * 0.1,
+                observations[:, 8] * -0.1,
+                observations[:, 12] * -0.1,
+            )
+        ),
+        0.1,
+        0.9,
     ).astype(np.float32)
     agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
     before = agent.pretraining_error(observations, targets)
@@ -65,10 +68,13 @@ def test_ppo_teacher_regularization_uses_rollout_states_after_pretraining(
     monkeypatch.setattr(config, "ACTOR_LEARNING_RATE", 1e-2)
     agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu", learning_rate=1e-2)
     observations = np.zeros((8, config.OBSERVATION_SIZE), dtype=np.float32)
-    zero_targets = np.zeros((8, 4), dtype=np.float32)
+    zero_targets = np.full((8, 4), 0.5, dtype=np.float32)
     agent.pretrain(observations, zero_targets, epochs=1, learning_rate=1e-6)
+    action_before_update = agent.actor.deterministic(
+        torch.zeros((1, config.OBSERVATION_SIZE))
+    ).detach()
 
-    online_teacher_target = np.full(4, 0.5, dtype=np.float32)
+    online_teacher_target = np.full(4, 0.8, dtype=np.float32)
     for observation in observations:
         _, action_info = agent.act(observation, deterministic=True)
         agent.store(
@@ -83,7 +89,7 @@ def test_ppo_teacher_regularization_uses_rollout_states_after_pretraining(
     agent.update(last_value=0.0, teacher_coefficient=10.0)
     learned_action = agent.actor.deterministic(torch.zeros((1, config.OBSERVATION_SIZE)))
 
-    assert torch.all(learned_action > 0.001)
+    assert torch.all(learned_action > action_before_update)
 
 
 def test_critic_warmup_updates_value_without_moving_pretrained_actor(
