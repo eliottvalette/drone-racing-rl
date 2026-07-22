@@ -238,9 +238,11 @@ class DroneEnv:
                 self.step_valid_crossings += 1
                 self.step_completed_laps += int(event.completed_lap)
                 self.last_crossing = event
-            elif event.kind is CrossingKind.INVALID:
+            elif event.kind in (CrossingKind.INVALID, CrossingKind.REVERSE):
                 self.step_invalid_crossings += 1
                 self.last_crossing = event
+                if event.kind is CrossingKind.REVERSE:
+                    break
         self.step_count += 1
         distance_after = float(np.linalg.norm(target_before_step.center - self.drone.body.position))
         self.step_progress = float(np.clip(distance_before - distance_after, -1.0, 1.0))
@@ -267,6 +269,8 @@ class DroneEnv:
         body = self.drone.body
         if not body.is_finite():
             return True, "non_finite"
+        if self.last_crossing.kind is CrossingKind.REVERSE:
+            return True, "reverse_crossing"
         if self.step_count > config.GROUND_GRACE_STEPS and len(
             self.world.contact_solver.active_contact_indices
         ):

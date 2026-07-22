@@ -25,6 +25,9 @@ CHECKPOINT_CONFIG_KEYS = (
     "PPO_TARGET_KL",
     "ENTROPY_COEFFICIENT",
     "REWARD_SCALE",
+    "ACTOR_LEARNING_RATE",
+    "CRITIC_LEARNING_RATE",
+    "CRITIC_WARMUP_EPISODES",
     "TEACHER_REGULARIZATION_START",
     "TEACHER_REGULARIZATION_EPISODES",
     "MODEL_HIDDEN_SIZE",
@@ -99,7 +102,7 @@ class PPOAgent:
         action_size: int,
         hover_command: float,
         device: str | torch.device,
-        learning_rate: float = config.LEARNING_RATE,
+        learning_rate: float | None = None,
     ) -> None:
         self.observation_size = observation_size
         self.action_size = action_size
@@ -109,11 +112,19 @@ class PPOAgent:
             self.device
         )
         self.critic = DroneCritic(observation_size, config.MODEL_HIDDEN_SIZE).to(self.device)
-        self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=learning_rate)
-        self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=learning_rate)
+        actor_learning_rate = (
+            config.ACTOR_LEARNING_RATE if learning_rate is None else learning_rate
+        )
+        critic_learning_rate = (
+            config.CRITIC_LEARNING_RATE if learning_rate is None else learning_rate
+        )
+        self.actor_optimizer = torch.optim.Adam(
+            self.actor.parameters(), lr=actor_learning_rate
+        )
+        self.critic_optimizer = torch.optim.Adam(
+            self.critic.parameters(), lr=critic_learning_rate
+        )
         self.buffer = RolloutBuffer()
-        self.reference_observations: Tensor | None = None
-        self.reference_targets: Tensor | None = None
 
     def _observation_tensor(self, observation: NDArray[np.floating]) -> Tensor:
         array = np.asarray(observation, dtype=np.float32)
@@ -195,7 +206,6 @@ class PPOAgent:
             raise ValueError("Invalid pretraining observation matrix")
         if target_tensor.shape != (observation_tensor.shape[0], self.action_size):
             raise ValueError("Invalid pretraining target matrix")
-        self.set_reference_dataset(observations, targets)
         optimizer = torch.optim.Adam(self.actor.parameters(), lr=learning_rate)
         for _ in range(epochs):
             prediction = self.actor.deterministic(observation_tensor)
@@ -204,24 +214,10 @@ class PPOAgent:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.actor.parameters(), config.MAX_GRAD_NORM)
             optimizer.step()
-        self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=config.LEARNING_RATE)
-        return {"pretrain_loss": self.pretraining_error(observations, targets)}
-
-    def set_reference_dataset(
-        self,
-        observations: NDArray[np.floating],
-        targets: NDArray[np.floating],
-    ) -> None:
-        observation_tensor = torch.as_tensor(
-            np.asarray(observations, dtype=np.float32), device=self.device
+        self.actor_optimizer = torch.optim.Adam(
+            self.actor.parameters(), lr=config.ACTOR_LEARNING_RATE
         )
-        target_tensor = torch.as_tensor(np.asarray(targets, dtype=np.float32), device=self.device)
-        if observation_tensor.ndim != 2 or observation_tensor.shape[1] != self.observation_size:
-            raise ValueError("Invalid reference observation matrix")
-        if target_tensor.shape != (observation_tensor.shape[0], self.action_size):
-            raise ValueError("Invalid reference target matrix")
-        self.reference_observations = observation_tensor
-        self.reference_targets = target_tensor
+        return {"pretrain_loss": self.pretraining_error(observations, targets)}
 
     def store(
         self,
@@ -278,6 +274,7 @@ class PPOAgent:
         self,
         last_value: float,
         teacher_coefficient: float = 0.0,
+        train_actor: bool = True,
     ) -> dict[str, float] | None:
         if len(self.buffer) == 0:
             return None
@@ -327,27 +324,17 @@ class PPOAgent:
                 actor_loss = (
                     -torch.min(unclipped, clipped).mean() - config.ENTROPY_COEFFICIENT * entropy
                 )
-                if self.reference_observations is not None and self.reference_targets is not None:
-                    reference_indices = torch.randint(
-                        len(self.reference_observations),
-                        (len(indices),),
-                        device=self.device,
-                    )
-                    teacher_loss = torch.nn.functional.mse_loss(
-                        self.actor.deterministic(self.reference_observations[reference_indices]),
-                        self.reference_targets[reference_indices],
-                    )
-                else:
-                    teacher_loss = torch.nn.functional.mse_loss(
-                        self.actor.deterministic(observations[indices]),
-                        reference_actions[indices],
-                    )
+                teacher_loss = torch.nn.functional.mse_loss(
+                    self.actor.deterministic(observations[indices]),
+                    reference_actions[indices],
+                )
                 actor_loss += teacher_coefficient * teacher_loss
 
-                self.actor_optimizer.zero_grad()
-                actor_loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), config.MAX_GRAD_NORM)
-                self.actor_optimizer.step()
+                if train_actor:
+                    self.actor_optimizer.zero_grad()
+                    actor_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.actor.parameters(), config.MAX_GRAD_NORM)
+                    self.actor_optimizer.step()
 
                 predicted_values = self.critic(observations[indices])
                 critic_loss = torch.nn.functional.smooth_l1_loss(
@@ -359,19 +346,22 @@ class PPOAgent:
                 self.critic_optimizer.step()
 
                 with torch.no_grad():
-                    updated_log_probabilities = self.actor.distribution(
-                        observations[indices]
-                    ).log_prob(actions[indices])
-                    approximate_kl = approximate_kl_divergence(
-                        old_log_probabilities[indices],
-                        updated_log_probabilities,
-                    )
+                    if train_actor:
+                        updated_log_probabilities = self.actor.distribution(
+                            observations[indices]
+                        ).log_prob(actions[indices])
+                        approximate_kl = approximate_kl_divergence(
+                            old_log_probabilities[indices],
+                            updated_log_probabilities,
+                        )
+                    else:
+                        approximate_kl = torch.zeros((), device=self.device)
                 actor_losses.append(float(actor_loss.item()))
                 critic_losses.append(float(critic_loss.item()))
                 entropy_values.append(float(entropy.item()))
                 kl_values.append(float(approximate_kl.item()))
                 teacher_losses.append(float(teacher_loss.item()))
-                if approximate_kl.item() > config.PPO_TARGET_KL:
+                if train_actor and approximate_kl.item() > config.PPO_TARGET_KL:
                     stop_early = True
                     break
             completed_epochs += 1
@@ -386,6 +376,7 @@ class PPOAgent:
             "teacher_loss": float(np.mean(teacher_losses)),
             "rollout_reward": float(np.sum(self.buffer.rewards)),
             "ppo_epochs_completed": float(completed_epochs),
+            "actor_updated": float(train_actor),
         }
         self.buffer.clear()
         return metrics
@@ -423,7 +414,15 @@ class PPOAgent:
             raise ValueError(f"checkpoint agent specification does not match: {source}")
         saved_config = checkpoint.get("training_config")
         current_config = _training_config_snapshot()
-        if saved_config != current_config and not config.ALLOW_CHECKPOINT_CONFIG_MISMATCH:
+        comparable_current_config = (
+            {name: current_config.get(name) for name in saved_config}
+            if isinstance(saved_config, dict)
+            else None
+        )
+        if (
+            saved_config != comparable_current_config
+            and not config.ALLOW_CHECKPOINT_CONFIG_MISMATCH
+        ):
             raise ValueError(
                 "checkpoint training configuration differs from config.py; "
                 "set ALLOW_CHECKPOINT_CONFIG_MISMATCH=True to override"

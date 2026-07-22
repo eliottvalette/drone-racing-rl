@@ -109,7 +109,12 @@ MODEL_HIDDEN_SIZE = 256
 ROLLOUT_STEPS = 512
 GAMMA = 0.995
 GAE_LAMBDA = 0.95
-LEARNING_RATE = 3e-5
+# The pretrained policy is already competent: fine-tune it more conservatively
+# than the initially untrained value function.
+ACTOR_LEARNING_RATE = 1e-6
+CRITIC_LEARNING_RATE = 3e-5
+LEARNING_RATE = CRITIC_LEARNING_RATE  # Legacy checkpoint compatibility.
+CRITIC_WARMUP_EPISODES = 100
 PPO_CLIP_EPS = 0.2
 PPO_EPOCHS = 4
 PPO_MINIBATCH_SIZE = 128
@@ -147,6 +152,6 @@ CHECKPOINT_DIR = Path("saved_models")
 CHECKPOINT_PATH = CHECKPOINT_DIR / "drone_race_v4.pt"
 BEST_CHECKPOINT_PATH = CHECKPOINT_DIR / "drone_race_best_v4.pt"
 VISUALIZATION_DIR = Path("visualizations")
-LOAD_MODEL = False
+LOAD_MODEL = True
 LOAD_MODEL_PATH = CHECKPOINT_PATH
 ALLOW_CHECKPOINT_CONFIG_MISMATCH = False

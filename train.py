@@ -220,50 +220,46 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
     if pretrained_loaded:
         print(f"loaded_pretrained_model_from={config.LOAD_MODEL_PATH} training_starts_at=0")
 
-    if config.PRETRAIN_ENABLED:
+    if config.PRETRAIN_ENABLED and not pretrained_loaded:
         teacher_observations, teacher_targets = collect_teacher_dataset(
             env,
             config.PRETRAIN_EPISODES,
             config.PRETRAIN_STEPS_PER_EPISODE,
         )
-        if not pretrained_loaded:
+        pretrain_metrics = agent.pretrain(
+            teacher_observations,
+            teacher_targets,
+            epochs=config.PRETRAIN_EPOCHS,
+            learning_rate=config.PRETRAIN_LEARNING_RATE,
+        )
+        collector.add(**pretrain_metrics)
+        print(
+            f"pretrain_samples={len(teacher_observations)} "
+            f"pretrain_loss={pretrain_metrics['pretrain_loss']:.6f}"
+        )
+        replay_observations = teacher_observations
+        replay_targets = teacher_targets
+        for dagger_round in range(config.PRETRAIN_DAGGER_ROUNDS):
+            student_observations, student_targets = collect_student_teacher_dataset(
+                agent,
+                env,
+                config.PRETRAIN_DAGGER_EPISODES,
+                config.PRETRAIN_DAGGER_STEPS,
+            )
+            replay_observations = np.concatenate((replay_observations, student_observations))
+            replay_targets = np.concatenate((replay_targets, student_targets))
             pretrain_metrics = agent.pretrain(
-                teacher_observations,
-                teacher_targets,
-                epochs=config.PRETRAIN_EPOCHS,
+                replay_observations,
+                replay_targets,
+                epochs=config.PRETRAIN_DAGGER_EPOCHS,
                 learning_rate=config.PRETRAIN_LEARNING_RATE,
             )
             collector.add(**pretrain_metrics)
             print(
-                f"pretrain_samples={len(teacher_observations)} "
-                f"pretrain_loss={pretrain_metrics['pretrain_loss']:.6f}"
+                f"dagger_round={dagger_round + 1}/{config.PRETRAIN_DAGGER_ROUNDS} "
+                f"samples={len(replay_observations)} "
+                f"loss={pretrain_metrics['pretrain_loss']:.6f}"
             )
-            replay_observations = teacher_observations
-            replay_targets = teacher_targets
-            for dagger_round in range(config.PRETRAIN_DAGGER_ROUNDS):
-                student_observations, student_targets = collect_student_teacher_dataset(
-                    agent,
-                    env,
-                    config.PRETRAIN_DAGGER_EPISODES,
-                    config.PRETRAIN_DAGGER_STEPS,
-                )
-                replay_observations = np.concatenate((replay_observations, student_observations))
-                replay_targets = np.concatenate((replay_targets, student_targets))
-                pretrain_metrics = agent.pretrain(
-                    replay_observations,
-                    replay_targets,
-                    epochs=config.PRETRAIN_DAGGER_EPOCHS,
-                    learning_rate=config.PRETRAIN_LEARNING_RATE,
-                )
-                collector.add(**pretrain_metrics)
-                print(
-                    f"dagger_round={dagger_round + 1}/{config.PRETRAIN_DAGGER_ROUNDS} "
-                    f"samples={len(replay_observations)} "
-                    f"loss={pretrain_metrics['pretrain_loss']:.6f}"
-                )
-        else:
-            agent.set_reference_dataset(teacher_observations, teacher_targets)
-
     best_evaluation_score: tuple[float, ...] | None = None
     if config.EVAL_ENABLED:
         initial_evaluation = evaluate_agent(agent, eval_env)
@@ -320,7 +316,11 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                 episode_length += 1
                 if len(agent.buffer) >= config.ROLLOUT_STEPS or terminated or truncated:
                     bootstrap = 0.0 if terminated else agent.value(next_observation)
-                    update_metrics = agent.update(bootstrap, teacher_coefficient) or {}
+                    update_metrics = agent.update(
+                        bootstrap,
+                        teacher_coefficient,
+                        train_actor=episode >= config.CRITIC_WARMUP_EPISODES,
+                    ) or {}
                     if update_metrics:
                         collector.add(**update_metrics)
                 if render_episode:

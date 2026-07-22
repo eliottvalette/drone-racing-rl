@@ -8,6 +8,14 @@ import config
 from agent import DronePolicyPlayer, PPOAgent, approximate_kl_divergence
 
 
+def test_default_finetuning_uses_conservative_actor_learning_rate() -> None:
+    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+
+    assert agent.actor_optimizer.param_groups[0]["lr"] == config.ACTOR_LEARNING_RATE
+    assert agent.critic_optimizer.param_groups[0]["lr"] == config.CRITIC_LEARNING_RATE
+    assert config.ACTOR_LEARNING_RATE < config.CRITIC_LEARNING_RATE
+
+
 def test_policy_player_loads_versioned_checkpoint(tmp_path: Path) -> None:
     hover_command = 0.4905
     checkpoint = tmp_path / "best.pt"
@@ -47,6 +55,68 @@ def test_supervised_pretraining_reduces_teacher_action_error() -> None:
     after = agent.pretraining_error(observations, targets)
     assert metrics["pretrain_loss"] == pytest.approx(after)
     assert after < before * 0.25
+
+
+def test_ppo_teacher_regularization_uses_rollout_states_after_pretraining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "PPO_EPOCHS", 1)
+    monkeypatch.setattr(config, "PPO_MINIBATCH_SIZE", 8)
+    monkeypatch.setattr(config, "ACTOR_LEARNING_RATE", 1e-2)
+    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu", learning_rate=1e-2)
+    observations = np.zeros((8, config.OBSERVATION_SIZE), dtype=np.float32)
+    zero_targets = np.zeros((8, 4), dtype=np.float32)
+    agent.pretrain(observations, zero_targets, epochs=1, learning_rate=1e-6)
+
+    online_teacher_target = np.full(4, 0.5, dtype=np.float32)
+    for observation in observations:
+        _, action_info = agent.act(observation, deterministic=True)
+        agent.store(
+            observation,
+            action_info,
+            reward=0.0,
+            terminated=False,
+            truncated=False,
+            reference_action=online_teacher_target,
+        )
+
+    agent.update(last_value=0.0, teacher_coefficient=10.0)
+    learned_action = agent.actor.deterministic(torch.zeros((1, config.OBSERVATION_SIZE)))
+
+    assert torch.all(learned_action > 0.001)
+
+
+def test_critic_warmup_updates_value_without_moving_pretrained_actor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "PPO_EPOCHS", 1)
+    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    observation = np.zeros(config.OBSERVATION_SIZE, dtype=np.float32)
+    actor_before = {name: value.detach().clone() for name, value in agent.actor.state_dict().items()}
+    critic_before = {
+        name: value.detach().clone() for name, value in agent.critic.state_dict().items()
+    }
+    for _ in range(8):
+        _, action_info = agent.act(observation, deterministic=True)
+        agent.store(
+            observation,
+            action_info,
+            reward=1.0,
+            terminated=False,
+            truncated=False,
+            reference_action=np.zeros(4, dtype=np.float32),
+        )
+
+    metrics = agent.update(last_value=0.0, teacher_coefficient=10.0, train_actor=False)
+
+    assert metrics is not None
+    assert metrics["actor_updated"] == 0.0
+    for name, value in agent.actor.state_dict().items():
+        torch.testing.assert_close(value, actor_before[name])
+    assert any(
+        not torch.equal(value, critic_before[name])
+        for name, value in agent.critic.state_dict().items()
+    )
 
 
 def test_kl_estimator_is_zero_for_same_policy_and_positive_for_shift() -> None:

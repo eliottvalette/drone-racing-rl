@@ -46,7 +46,7 @@ def test_reverse_wrong_order_and_insufficient_clearance_are_invalid() -> None:
         compact_drone_points(target.center),
         0.1,
     )
-    assert reverse.kind is CrossingKind.INVALID
+    assert reverse.kind is CrossingKind.REVERSE
     assert course.target_index == 0
 
     wrong = course.gates[1]

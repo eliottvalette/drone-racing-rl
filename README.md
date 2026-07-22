@@ -119,3 +119,7 @@ ensuite la vitesse locale divisée par la vitesse cible, la verticale du monde v
 depuis le drone, la vitesse angulaire locale divisée par 5 et les quatre poussées
 réelles normalisées. Elle ne contient ni position, ni cap, ni numéro de porte
 absolus.
+
+Une traversée dans le sens inverse d'une porte termine immédiatement l'épisode
+avec `done_reason="reverse_crossing"`. Elle compte comme traversée invalide : la
+récompense reçoit donc la pénalité d'invalidité et la pénalité terminale.

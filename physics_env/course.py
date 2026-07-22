@@ -15,6 +15,7 @@ class CrossingKind(str, Enum):
     NONE = "none"
     VALID = "valid"
     INVALID = "invalid"
+    REVERSE = "reverse"
 
 
 @dataclass(frozen=True)
@@ -112,8 +113,11 @@ class Course:
                 continue
             if gate.radial_distance(current) > gate.radius + self.miss_margin:
                 continue
+            if reverse:
+                self.invalid_crossings += 1
+                return CrossingEvent(CrossingKind.REVERSE, gate_index)
             valid = (
-                gate_index == self.target_index and forward and gate.contains_all(clearance_points)
+                gate_index == self.target_index and gate.contains_all(clearance_points)
             )
             if not valid:
                 self.invalid_crossings += 1

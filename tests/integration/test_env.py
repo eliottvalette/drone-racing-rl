@@ -94,6 +94,20 @@ def test_observation_is_a_normalized_relative_three_gate_chain() -> None:
     env.close()
 
 
+def test_observation_does_not_change_under_global_translation() -> None:
+    env = DroneEnv(rendering=False, headless=True)
+    original = env.reset(seed=43)
+    translation = np.array([31.0, -7.0, 19.0])
+
+    env.drone.body.position += translation
+    for gate in env.course.gates:
+        gate.center[:] += translation
+
+    translated = env._observation()
+    np.testing.assert_allclose(translated, original, atol=1e-7)
+    env.close()
+
+
 def test_termination_reasons_are_explicit() -> None:
     env = DroneEnv(rendering=False, headless=True)
     env.drone.body.position[0] = 21.0
@@ -104,6 +118,26 @@ def test_termination_reasons_are_explicit() -> None:
     env.reset()
     env.drone.body.position[0] = np.nan
     assert env._termination() == (True, "non_finite")
+    env.close()
+
+
+def test_reverse_gate_crossing_terminates_episode_with_penalty() -> None:
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    gate = env.course.target_gate
+    env.drone.body.position[:] = gate.center + gate.normal * 0.02
+    env.drone.body.linear_velocity[:] = -gate.normal * 2.0
+
+    _, reward, terminated, truncated, info = env.step(
+        np.full(config.ACTION_SIZE, env.hover_command)
+    )
+
+    assert terminated
+    assert not truncated
+    assert info["done_reason"] == "reverse_crossing"
+    assert info["invalid_crossings"] == 1
+    assert info["target_gate"] == 0
+    assert reward <= config.TERMINAL_PENALTY
     env.close()
 
 
