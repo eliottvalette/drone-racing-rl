@@ -16,6 +16,7 @@ from physics_env import (
     Course,
     CrossingEvent,
     CrossingKind,
+    CrossingReason,
     Drone,
     Gate,
     GroundContactSolver,
@@ -39,6 +40,81 @@ def toggle_control_mode(mode: ControlMode) -> ControlMode:
     if mode is ControlMode.POLICY:
         return ControlMode.MANUAL
     return ControlMode.POLICY
+
+
+def gate_passage_reward(segment_time: float, centering_fraction: float) -> float:
+    """Reward a gate from centering quality plus a bounded segment-speed bonus."""
+    if not np.isfinite(segment_time) or segment_time < 0.0:
+        raise ValueError("segment_time must be finite and non-negative")
+    if not np.isfinite(centering_fraction) or not 0.0 <= centering_fraction <= 1.0:
+        raise ValueError("centering_fraction must be finite and inside [0, 1]")
+    centering_reward = config.MIN_CENTERED_GATE_REWARD + centering_fraction * (
+        config.MAX_CENTERED_GATE_REWARD - config.MIN_CENTERED_GATE_REWARD
+    )
+    time_fraction = min(segment_time / config.GATE_SPEED_BONUS_WINDOW_SECONDS, 1.0)
+    return float(centering_reward + config.FAST_GATE_BONUS * (1.0 - time_fraction))
+
+
+def segment_time_penalty(segment_time: float) -> float:
+    """Return a bounded per-step cost that grows as the current segment ages."""
+    if not np.isfinite(segment_time) or segment_time < 0.0:
+        raise ValueError("segment_time must be finite and non-negative")
+    time_fraction = min(segment_time / config.SEGMENT_TIME_TARGET_SECONDS, 1.0)
+    return float(
+        config.BASE_TIME_PENALTY
+        + config.LATE_TIME_PENALTY * time_fraction * time_fraction
+    )
+
+
+def gate_alignment_potential(
+    gate: Gate,
+    body_position: NDArray[np.floating],
+    clearance_points: NDArray[np.floating],
+) -> float:
+    """Score bounded progress toward reaching the gate plane with full clearance."""
+    approach_progress = np.clip(
+        1.0
+        + gate.signed_distance(body_position)
+        / config.GATE_ALIGNMENT_APPROACH_DISTANCE,
+        0.0,
+        1.0,
+    )
+    normalized_clearance = np.clip(
+        gate.clearance_margin(clearance_points) / gate.radius,
+        -1.0,
+        1.0,
+    )
+    return float(approach_progress * normalized_clearance)
+
+
+def gate_centering_fraction(
+    gate: Gate,
+    body_position: NDArray[np.floating],
+    clearance_points: NDArray[np.floating],
+) -> float:
+    """Return 0 at the valid clearance boundary and 1 at geometric center."""
+    geometry = np.asarray(clearance_points, dtype=np.float64)
+    body_center = np.asarray(body_position, dtype=np.float64)
+    if (
+        geometry.ndim != 2
+        or geometry.shape[1] != 3
+        or body_center.shape != (3,)
+        or not np.all(np.isfinite(geometry))
+        or not np.all(np.isfinite(body_center))
+    ):
+        raise ValueError("Centering geometry and body position must be finite 3D values")
+    local_offsets = geometry - body_center
+    projected_local_offsets = local_offsets - np.outer(
+        local_offsets @ gate.normal,
+        gate.normal,
+    )
+    drone_radius = float(np.max(np.linalg.norm(projected_local_offsets, axis=1)))
+    maximum_clearance = gate.radius - drone_radius
+    if maximum_clearance <= 1e-12:
+        return 0.0
+    return float(
+        np.clip(gate.clearance_margin(geometry) / maximum_clearance, 0.0, 1.0)
+    )
 
 
 def resolve_playback_checkpoint(best: Path, latest: Path) -> Path:
@@ -82,6 +158,8 @@ class DroneEnv:
             ),
             config.GATE_MISS_MARGIN,
         )
+        self.start_gate_index = self.course.target_index
+        self.invalid_crossing_details: dict[str, int] = {}
         self.step_count = 0
         self.inverted_steps = 0
         self.previous_action = np.zeros(config.ACTION_SIZE, dtype=np.float64)
@@ -89,12 +167,20 @@ class DroneEnv:
         self.last_done_reason = "running"
         self.last_crossing = CrossingEvent()
         self.step_progress = 0.0
+        self.step_gate_passage_reward = 0.0
+        self.step_gate_centering_fraction = 0.0
         self.step_valid_crossings = 0
         self.step_invalid_crossings = 0
         self.step_completed_laps = 0
+        self.step_alignment_reward = 0.0
+        self.steps_since_valid_gate = 0
+        self.steps_without_progress = 0
         self.drone: Drone
         self.world: PhysicsWorld
         self._build_world()
+        self.best_target_distance = float(
+            np.linalg.norm(self.course.target_gate.center - self.drone.body.position)
+        )
 
     def _build_world(
         self,
@@ -146,15 +232,22 @@ class DroneEnv:
         seed: int | None = None,
         randomize: bool = False,
         difficulty: float = 1.0,
+        target_gate_index: int | None = None,
     ) -> NDArray[np.float32]:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
         if not 0.0 <= difficulty <= 1.0:
             raise ValueError("difficulty must be inside [0, 1]")
-        target_index = 0
-        if randomize and self.rng.random() < difficulty:
+        if target_gate_index is not None and not (
+            0 <= target_gate_index < len(self.course.gates)
+        ):
+            raise ValueError("target_gate_index is outside the course")
+        target_index = 0 if target_gate_index is None else target_gate_index
+        if target_gate_index is None and randomize:
             target_index = int(self.rng.integers(len(self.course.gates)))
         self.course.reset(target_index)
+        self.start_gate_index = target_index
+        self.invalid_crossing_details = {}
         gate = self.course.target_gate
         self.spawn_position = gate.center - gate.normal * config.GATE_SPAWN_DISTANCE
         heading = float(np.arctan2(gate.normal[0], gate.normal[2]))
@@ -191,9 +284,17 @@ class DroneEnv:
         self.last_done_reason = "running"
         self.last_crossing = CrossingEvent()
         self.step_progress = 0.0
+        self.step_gate_passage_reward = 0.0
+        self.step_gate_centering_fraction = 0.0
         self.step_valid_crossings = 0
         self.step_invalid_crossings = 0
         self.step_completed_laps = 0
+        self.step_alignment_reward = 0.0
+        self.steps_since_valid_gate = 0
+        self.steps_without_progress = 0
+        self.best_target_distance = float(
+            np.linalg.norm(self.course.target_gate.center - self.drone.body.position)
+        )
         return self._observation()
 
     def _validate_action(self, action: NDArray[np.floating]) -> NDArray[np.float64]:
@@ -213,12 +314,20 @@ class DroneEnv:
         clipped_action = self._validate_action(action)
         self.drone.set_motor_commands(clipped_action)
         target_before_step = self.course.target_gate
+        alignment_before = gate_alignment_potential(
+            target_before_step,
+            self.drone.body.position,
+            self._clearance_points(),
+        )
         distance_before = float(
             np.linalg.norm(target_before_step.center - self.drone.body.position)
         )
         self.step_valid_crossings = 0
         self.step_invalid_crossings = 0
         self.step_completed_laps = 0
+        self.step_gate_passage_reward = 0.0
+        self.step_gate_centering_fraction = 0.0
+        self.step_alignment_reward = 0.0
         self.last_crossing = CrossingEvent()
         for substep in range(config.PHYSICS_SUBSTEPS):
             previous_center = self.drone.body.position.copy()
@@ -228,21 +337,65 @@ class DroneEnv:
             simulation_time = (
                 self.step_count * config.PHYSICS_SUBSTEPS + substep + 1
             ) * config.PHYSICS_DT
+            clearance_points = self._clearance_points()
             event = self.course.observe_motion(
                 previous_center,
                 self.drone.body.position,
-                self._clearance_points(),
+                clearance_points,
                 simulation_time,
             )
             if event.kind is CrossingKind.VALID:
                 self.step_valid_crossings += 1
                 self.step_completed_laps += int(event.completed_lap)
                 self.last_crossing = event
+                if event.segment_time is None:
+                    raise RuntimeError("Valid crossing is missing its segment time")
+                self.step_gate_centering_fraction = gate_centering_fraction(
+                    target_before_step,
+                    self.drone.body.position,
+                    clearance_points,
+                )
+                self.step_gate_passage_reward += gate_passage_reward(
+                    event.segment_time,
+                    self.step_gate_centering_fraction,
+                )
             elif event.kind in (CrossingKind.INVALID, CrossingKind.REVERSE):
                 self.step_invalid_crossings += 1
                 self.last_crossing = event
-                if event.kind is CrossingKind.REVERSE:
-                    break
+                if event.gate_index is not None:
+                    detail = f"{event.reason.value}@G{event.gate_index + 1}"
+                    self.invalid_crossing_details[detail] = (
+                        self.invalid_crossing_details.get(detail, 0) + 1
+                    )
+                break
+        alignment_after = gate_alignment_potential(
+            target_before_step,
+            self.drone.body.position,
+            self._clearance_points(),
+        )
+        self.step_alignment_reward = config.GATE_ALIGNMENT_REWARD_WEIGHT * (
+            alignment_after - alignment_before
+        )
+        if self.step_valid_crossings:
+            self.steps_since_valid_gate = 0
+        else:
+            self.steps_since_valid_gate += 1
+        target_distance = float(
+            np.linalg.norm(self.course.target_gate.center - self.drone.body.position)
+        )
+        if self.step_valid_crossings:
+            self.best_target_distance = target_distance
+            self.steps_without_progress = 0
+        elif target_distance > config.STAGNATION_DETECTION_RADIUS:
+            self.best_target_distance = min(self.best_target_distance, target_distance)
+            self.steps_without_progress = 0
+        elif target_distance <= (
+            self.best_target_distance - config.STAGNATION_PROGRESS_EPSILON
+        ):
+            self.best_target_distance = target_distance
+            self.steps_without_progress = 0
+        else:
+            self.steps_without_progress += 1
         self.step_count += 1
         distance_after = float(np.linalg.norm(target_before_step.center - self.drone.body.position))
         self.step_progress = float(np.clip(distance_before - distance_after, -1.0, 1.0))
@@ -271,6 +424,12 @@ class DroneEnv:
             return True, "non_finite"
         if self.last_crossing.kind is CrossingKind.REVERSE:
             return True, "reverse_crossing"
+        if self.last_crossing.reason is CrossingReason.CLEARANCE:
+            return True, "clearance_failure"
+        if self.last_crossing.reason is CrossingReason.WRONG_ORDER:
+            return True, "wrong_order_crossing"
+        if self.steps_without_progress >= config.STAGNATION_TIMEOUT_STEPS:
+            return True, "stagnation"
         if self.step_count > config.GROUND_GRACE_STEPS and len(
             self.world.contact_solver.active_contact_indices
         ):
@@ -287,11 +446,11 @@ class DroneEnv:
 
     def _reward(self, action: NDArray[np.float64], upright: float, terminated: bool) -> float:
         body = self.drone.body
-        reward = config.PROGRESS_REWARD_WEIGHT * self.step_progress
-        reward += config.GATE_REWARD * self.step_valid_crossings
+        reward = self.step_gate_passage_reward
+        reward += self.step_alignment_reward
         reward += config.LAP_REWARD * self.step_completed_laps
         reward -= config.INVALID_CROSSING_PENALTY * self.step_invalid_crossings
-        reward -= config.TIME_PENALTY
+        reward -= segment_time_penalty(self.segment_elapsed_seconds)
         reward -= config.UPRIGHT_REWARD_WEIGHT * (1.0 - upright)
         reward -= config.ANGULAR_SPEED_PENALTY * min(
             float(body.angular_velocity @ body.angular_velocity), 25.0
@@ -307,12 +466,17 @@ class DroneEnv:
         rotor_points = self.drone.rotor_positions_body @ body.rotation_matrix.T + body.position
         return np.vstack((body.world_vertices(), rotor_points))
 
+    @property
+    def segment_elapsed_seconds(self) -> float:
+        return self.steps_since_valid_gate * config.CONTROL_DT
+
     def _observation(self) -> NDArray[np.float32]:
         body = self.drone.body
         rotation = body.rotation_matrix
         target = self.course.target_gate
         following = self.course.next_gate
         future = self.course.next_next_gate
+        target_clearance_margin = target.clearance_margin(self._clearance_points())
         gravity_norm = float(np.linalg.norm(config.GRAVITY))
         if gravity_norm <= 1e-12:
             raise RuntimeError("Observation requires non-zero gravity")
@@ -332,6 +496,20 @@ class DroneEnv:
                 rotation.T @ world_up,
                 rotation.T @ body.angular_velocity / config.OBSERVATION_ANGULAR_SPEED_SCALE,
                 self.drone.motor_thrusts / self.drone.max_thrust,
+                np.array(
+                    [
+                        target.signed_distance(body.position)
+                        / config.OBSERVATION_POSITION_SCALE,
+                        target.radial_distance(body.position) / target.radius,
+                        target_clearance_margin / target.radius,
+                        min(
+                            self.segment_elapsed_seconds
+                            / config.SEGMENT_TIME_TARGET_SECONDS,
+                            1.0,
+                        ),
+                    ],
+                    dtype=np.float64,
+                ),
             ]
         ).astype(np.float32)
         if observation.shape != (config.OBSERVATION_SIZE,):
@@ -350,12 +528,20 @@ class DroneEnv:
             "motor_commands": self.drone.motor_commands.copy(),
             "motor_thrusts": self.drone.motor_thrusts.copy(),
             "contact_count": int(len(self.world.contact_solver.active_contact_indices)),
+            "start_gate": self.start_gate_index,
             "target_gate": self.course.target_index,
             "valid_crossings": self.course.valid_crossings,
             "invalid_crossings": self.course.invalid_crossings,
             "laps": self.course.laps,
             "last_crossing": self.last_crossing.kind.value,
+            "last_crossing_reason": self.last_crossing.reason.value,
+            "invalid_crossing_details": dict(self.invalid_crossing_details),
             "last_segment_time": self.last_crossing.segment_time,
+            "gate_centering_fraction": self.step_gate_centering_fraction,
+            "step_valid_crossings": self.step_valid_crossings,
+            "segment_elapsed_seconds": self.segment_elapsed_seconds,
+            "alignment_reward": self.step_alignment_reward,
+            "steps_without_progress": self.steps_without_progress,
             "progress": self.step_progress,
         }
 

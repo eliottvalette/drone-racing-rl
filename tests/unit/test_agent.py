@@ -8,6 +8,16 @@ import config
 from agent import DronePolicyPlayer, PPOAgent, approximate_kl_divergence
 
 
+def test_discount_horizon_preserves_delayed_gate_credit() -> None:
+    four_seconds = 4 * config.CONTROL_HZ
+    eight_seconds = 8 * config.CONTROL_HZ
+
+    assert config.GAMMA == pytest.approx(0.997)
+    assert config.GAE_LAMBDA == pytest.approx(0.97)
+    assert config.GAMMA**four_seconds >= 0.69
+    assert config.GAMMA**eight_seconds >= 0.48
+
+
 def test_default_finetuning_uses_conservative_actor_learning_rate() -> None:
     agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
 

@@ -34,12 +34,32 @@ def test_actor_deterministic_output_is_motor_thrust_not_control_axes() -> None:
     np.testing.assert_allclose(mean.detach().numpy(), np.full((1, 4), 0.4905), atol=1e-6)
 
 
-def test_actor_has_learnable_bounded_initial_standard_deviation() -> None:
+def test_actor_reduces_exploration_smoothly_near_gate_plane() -> None:
     actor = DroneActor(observation_size=config.OBSERVATION_SIZE, action_size=4)
-    distribution = actor.latent_distribution(torch.zeros((1, config.OBSERVATION_SIZE)))
-    standard_deviation = distribution.base_dist.scale.detach().numpy()[0]
-    assert np.all(standard_deviation >= 0.02)
-    assert np.all(standard_deviation <= 0.25)
+    observations = torch.zeros((2, config.OBSERVATION_SIZE))
+    observations[0, 31] = (
+        config.POLICY_EXPLORATION_PRECISE_DISTANCE
+        / config.OBSERVATION_POSITION_SCALE
+    )
+
+    distribution = actor.latent_distribution(observations)
+    standard_deviations = distribution.base_dist.scale.detach().numpy()
+
+    np.testing.assert_allclose(
+        standard_deviations[0],
+        np.full(4, config.POLICY_INITIAL_LATENT_STD),
+        atol=1e-7,
+    )
+    np.testing.assert_allclose(
+        standard_deviations[1],
+        np.full(
+            4,
+            config.POLICY_INITIAL_LATENT_STD
+            * config.POLICY_NEAR_GATE_EXPLORATION_SCALE,
+        ),
+        atol=1e-7,
+    )
+    assert np.all(standard_deviations[1] < standard_deviations[0])
 
 
 def test_critic_returns_one_value_per_state() -> None:

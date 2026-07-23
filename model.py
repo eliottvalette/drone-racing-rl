@@ -8,6 +8,8 @@ import torch
 from torch import Tensor, nn
 from torch.distributions import Independent, Normal
 
+import config
+
 
 def _initialize_hidden_layers(network: nn.Sequential) -> None:
     for module in network:
@@ -36,7 +38,10 @@ class DroneActor(nn.Module):
             nn.Tanh(),
         )
         self.mean_head = nn.Linear(hidden_size, action_size)
-        initial_standard_deviation = torch.full((action_size,), 0.05)
+        initial_standard_deviation = torch.full(
+            (action_size,),
+            config.POLICY_INITIAL_LATENT_STD,
+        )
         self.log_standard_deviation = nn.Parameter(initial_standard_deviation.log())
         _initialize_hidden_layers(self.backbone)
         nn.init.zeros_(self.mean_head.weight)
@@ -51,8 +56,26 @@ class DroneActor(nn.Module):
 
     def latent_distribution(self, observations: Tensor) -> Independent:
         mean = self.latent_mean(observations)
-        log_standard_deviation = self.log_standard_deviation.clamp(-4.0, 0.0)
-        return Independent(Normal(mean, log_standard_deviation.exp().expand_as(mean)), 1)
+        base_standard_deviation = self.log_standard_deviation.exp().clamp(
+            config.POLICY_MIN_LATENT_STD,
+            config.POLICY_MAX_LATENT_STD,
+        )
+        plane_distance = (
+            observations[..., 31].abs() * config.OBSERVATION_POSITION_SCALE
+        )
+        distance_fraction = torch.clamp(
+            plane_distance / config.POLICY_EXPLORATION_PRECISE_DISTANCE,
+            0.0,
+            1.0,
+        )
+        exploration_scale = config.POLICY_NEAR_GATE_EXPLORATION_SCALE + (
+            1.0 - config.POLICY_NEAR_GATE_EXPLORATION_SCALE
+        ) * distance_fraction
+        standard_deviation = (
+            base_standard_deviation.expand_as(mean)
+            * exploration_scale.unsqueeze(-1)
+        )
+        return Independent(Normal(mean, standard_deviation), 1)
 
     def deterministic(self, observations: Tensor) -> Tensor:
         return self.forward(observations)

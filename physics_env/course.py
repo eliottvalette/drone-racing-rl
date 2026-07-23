@@ -18,6 +18,14 @@ class CrossingKind(str, Enum):
     REVERSE = "reverse"
 
 
+class CrossingReason(str, Enum):
+    NONE = "none"
+    VALID = "valid"
+    WRONG_ORDER = "wrong_order"
+    CLEARANCE = "clearance"
+    REVERSE = "reverse"
+
+
 @dataclass(frozen=True)
 class Gate:
     center: NDArray[np.float64]
@@ -45,12 +53,17 @@ class Gate:
         return float(np.linalg.norm(in_plane))
 
     def contains_all(self, points: NDArray[np.floating]) -> bool:
+        return self.clearance_margin(points) >= 0.0
+
+    def clearance_margin(self, points: NDArray[np.floating]) -> float:
+        """Return positive radial room when every supplied point fits in the gate."""
         geometry = np.asarray(points, dtype=np.float64)
         if geometry.ndim != 2 or geometry.shape[1] != 3 or not np.all(np.isfinite(geometry)):
             raise ValueError("Clearance geometry must have finite shape (N, 3)")
         offsets = geometry - self.center
         projected = offsets - np.outer(offsets @ self.normal, self.normal)
-        return bool(np.all(np.linalg.norm(projected, axis=1) <= self.radius))
+        maximum_radius = float(np.max(np.linalg.norm(projected, axis=1)))
+        return self.radius - maximum_radius
 
 
 @dataclass(frozen=True)
@@ -59,6 +72,7 @@ class CrossingEvent:
     gate_index: int | None = None
     segment_time: float | None = None
     completed_lap: bool = False
+    reason: CrossingReason = CrossingReason.NONE
 
 
 class Course:
@@ -115,13 +129,25 @@ class Course:
                 continue
             if reverse:
                 self.invalid_crossings += 1
-                return CrossingEvent(CrossingKind.REVERSE, gate_index)
-            valid = (
-                gate_index == self.target_index and gate.contains_all(clearance_points)
-            )
-            if not valid:
+                return CrossingEvent(
+                    kind=CrossingKind.REVERSE,
+                    gate_index=gate_index,
+                    reason=CrossingReason.REVERSE,
+                )
+            if gate_index != self.target_index:
                 self.invalid_crossings += 1
-                return CrossingEvent(CrossingKind.INVALID, gate_index)
+                return CrossingEvent(
+                    kind=CrossingKind.INVALID,
+                    gate_index=gate_index,
+                    reason=CrossingReason.WRONG_ORDER,
+                )
+            if not gate.contains_all(clearance_points):
+                self.invalid_crossings += 1
+                return CrossingEvent(
+                    kind=CrossingKind.INVALID,
+                    gate_index=gate_index,
+                    reason=CrossingReason.CLEARANCE,
+                )
 
             segment_time = max(0.0, float(simulation_time) - self.last_valid_time)
             self.last_valid_time = float(simulation_time)
@@ -130,5 +156,11 @@ class Course:
             completed_lap = self.valid_crossings % len(self.gates) == 0
             self.laps += int(completed_lap)
             self.target_index = (self.target_index + 1) % len(self.gates)
-            return CrossingEvent(CrossingKind.VALID, gate_index, segment_time, completed_lap)
+            return CrossingEvent(
+                kind=CrossingKind.VALID,
+                gate_index=gate_index,
+                segment_time=segment_time,
+                completed_lap=completed_lap,
+                reason=CrossingReason.VALID,
+            )
         return CrossingEvent()

@@ -1,6 +1,6 @@
 import numpy as np
 
-from physics_env.course import Course, CrossingKind, Gate
+from physics_env.course import Course, CrossingKind, CrossingReason, Gate
 
 
 def square_course() -> Course:
@@ -47,6 +47,7 @@ def test_reverse_wrong_order_and_insufficient_clearance_are_invalid() -> None:
         0.1,
     )
     assert reverse.kind is CrossingKind.REVERSE
+    assert reverse.reason is CrossingReason.REVERSE
     assert course.target_index == 0
 
     wrong = course.gates[1]
@@ -57,6 +58,7 @@ def test_reverse_wrong_order_and_insufficient_clearance_are_invalid() -> None:
         0.2,
     )
     assert wrong_event.kind is CrossingKind.INVALID
+    assert wrong_event.reason is CrossingReason.WRONG_ORDER
 
     wide_points = compact_drone_points(target.center)
     wide_points[0, 1] = target.center[1] + 1.3
@@ -67,6 +69,7 @@ def test_reverse_wrong_order_and_insufficient_clearance_are_invalid() -> None:
         0.3,
     )
     assert missed.kind is CrossingKind.INVALID
+    assert missed.reason is CrossingReason.CLEARANCE
     assert course.invalid_crossings == 3
 
 

@@ -21,19 +21,41 @@ CONTROL_DT = 1.0 / CONTROL_HZ
 
 # World and body (SI units)
 GRAVITY = np.array([0.0, -9.81, 0.0], dtype=np.float64)
-GATE_CENTERS = np.array(
+COURSE_ID = "s_loop_8_x2_v1"
+COURSE_HORIZONTAL_SCALE = 2.0
+_BASE_GATE_CENTERS = np.array(
     [
-        [-4.0, 2.0, -4.0],
-        [-4.0, 2.0, 4.0],
-        [4.0, 2.0, 4.0],
-        [4.0, 2.0, -4.0],
+        [-6.0, 2.0, 0.0],
+        [-4.0, 3.2, 4.0],
+        [1.0, 4.6, 5.0],
+        [5.0, 3.8, 3.0],
+        [2.0, 2.2, 0.0],
+        [5.0, 3.0, -3.0],
+        [0.0, 4.8, -5.0],
+        [-5.0, 3.1, -3.0],
     ],
     dtype=np.float64,
 )
-GATE_NORMALS = np.array(
-    [[-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
-    dtype=np.float64,
-)
+GATE_CENTERS = _BASE_GATE_CENTERS.copy()
+GATE_CENTERS[:, (0, 2)] *= COURSE_HORIZONTAL_SCALE
+
+
+def _horizontal_tangent_normals(centers: np.ndarray) -> np.ndarray:
+    """Derive vertical-gate normals from the closed course's horizontal tangents."""
+    points = np.asarray(centers, dtype=np.float64)
+    if points.ndim != 2 or points.shape[0] < 3 or points.shape[1] != 3:
+        raise ValueError("A closed course requires at least three finite 3D centers")
+    if not np.all(np.isfinite(points)):
+        raise ValueError("Gate centers must be finite")
+    tangents = np.roll(points, -1, axis=0) - np.roll(points, 1, axis=0)
+    tangents[:, 1] = 0.0
+    lengths = np.linalg.norm(tangents, axis=1, keepdims=True)
+    if np.any(lengths <= 1e-12):
+        raise ValueError("Adjacent gate centers must define non-zero horizontal tangents")
+    return tangents / lengths
+
+
+GATE_NORMALS = _horizontal_tangent_normals(GATE_CENTERS)
 GATE_RADIUS = 1.25
 GATE_MISS_MARGIN = 1.0
 GATE_SPAWN_DISTANCE = 2.0
@@ -70,24 +92,34 @@ CONTACT_THRESHOLD = 0.002
 CONTACT_ITERATIONS = 8
 
 # Episode and reward
-OBSERVATION_POSITION_SCALE = 10.0
+OBSERVATION_POSITION_SCALE = 20.0
 OBSERVATION_LINEAR_SPEED_SCALE = TEACHER_TARGET_SPEED
 OBSERVATION_ANGULAR_SPEED_SCALE = 5.0
-OBSERVATION_SIZE = 31
+OBSERVATION_SIZE = 35
 ACTION_SIZE = 4
 MAX_EPISODE_SECONDS = 30.0
 MAX_EPISODE_STEPS = int(MAX_EPISODE_SECONDS * CONTROL_HZ)
+STAGNATION_TIMEOUT_SECONDS = 1.5
+STAGNATION_TIMEOUT_STEPS = int(STAGNATION_TIMEOUT_SECONDS * CONTROL_HZ)
+STAGNATION_PROGRESS_EPSILON = 0.05
+STAGNATION_DETECTION_RADIUS = 3.0
 GROUND_GRACE_SECONDS = 0.25
 GROUND_GRACE_STEPS = int(GROUND_GRACE_SECONDS * CONTROL_HZ)
 INVERTED_GRACE_SECONDS = 0.25
 INVERTED_GRACE_STEPS = int(INVERTED_GRACE_SECONDS * CONTROL_HZ)
-MAX_HORIZONTAL_DISTANCE = 20.0
+MAX_HORIZONTAL_DISTANCE = 30.0
 MAX_ALTITUDE = 10.0
-PROGRESS_REWARD_WEIGHT = 1.0
-GATE_REWARD = 10.0
+MIN_CENTERED_GATE_REWARD = 5.0
+MAX_CENTERED_GATE_REWARD = 10.0
+FAST_GATE_BONUS = 10.0
+GATE_SPEED_BONUS_WINDOW_SECONDS = 4.0
 LAP_REWARD = 20.0
 INVALID_CROSSING_PENALTY = 10.0
-TIME_PENALTY = 0.01
+SEGMENT_TIME_TARGET_SECONDS = 2.0
+BASE_TIME_PENALTY = 0.002
+LATE_TIME_PENALTY = 0.040
+GATE_ALIGNMENT_APPROACH_DISTANCE = 3.0
+GATE_ALIGNMENT_REWARD_WEIGHT = 2.0
 UPRIGHT_REWARD_WEIGHT = 0.02
 ANGULAR_SPEED_PENALTY = 0.002
 ACTION_CHANGE_PENALTY = 0.01
@@ -107,14 +139,21 @@ MANUAL_MOTOR_RATE = 0.50
 TRAIN_EPISODES = 2_000
 MODEL_HIDDEN_SIZE = 256
 ROLLOUT_STEPS = 512
-GAMMA = 0.995
-GAE_LAMBDA = 0.95
+POLICY_INITIAL_LATENT_STD = 0.02
+POLICY_MIN_LATENT_STD = 0.003
+POLICY_MAX_LATENT_STD = 0.03
+POLICY_EXPLORATION_PRECISE_DISTANCE = 2.0
+POLICY_NEAR_GATE_EXPLORATION_SCALE = 0.25
+# Preserve useful credit over the longer gate-to-gate travel time without using
+# the very high-variance horizon of gamma=0.999.
+GAMMA = 0.997
+GAE_LAMBDA = 0.97
 # The pretrained policy is already competent: fine-tune it more conservatively
 # than the initially untrained value function.
 ACTOR_LEARNING_RATE = 1e-6
 CRITIC_LEARNING_RATE = 3e-5
 LEARNING_RATE = CRITIC_LEARNING_RATE  # Legacy checkpoint compatibility.
-CRITIC_WARMUP_EPISODES = 100
+CRITIC_WARMUP_EPISODES = 0
 PPO_CLIP_EPS = 0.2
 PPO_EPOCHS = 4
 PPO_MINIBATCH_SIZE = 128
@@ -131,7 +170,8 @@ EVAL_ENABLED = True
 EVAL_INTERVAL = 100
 EVAL_EPISODES = 10
 EVAL_SECONDS = 60.0
-CURRICULUM_EPISODES = 500
+RESTORE_BEST_ACTOR_ON_REGRESSION = True
+CURRICULUM_EPISODES = 2_000
 CURRICULUM_START_DIFFICULTY = 0.10
 PRETRAIN_ENABLED = True
 PRETRAIN_EPISODES = 32
@@ -149,8 +189,8 @@ RENDER_EVERY_N_EPISODES = 10
 
 # Runtime paths
 CHECKPOINT_DIR = Path("saved_models")
-CHECKPOINT_PATH = CHECKPOINT_DIR / "drone_race_v5.pt"
-BEST_CHECKPOINT_PATH = CHECKPOINT_DIR / "drone_race_best_v5.pt"
+CHECKPOINT_PATH = CHECKPOINT_DIR / "drone_race_v10.pt"
+BEST_CHECKPOINT_PATH = CHECKPOINT_DIR / "drone_race_best_v10.pt"
 VISUALIZATION_DIR = Path("visualizations")
 LOAD_MODEL = False
 LOAD_MODEL_PATH = BEST_CHECKPOINT_PATH

@@ -14,8 +14,9 @@ from torch import Tensor
 import config
 from model import DroneActor, DroneCritic
 
-CHECKPOINT_FORMAT_VERSION = 5
+CHECKPOINT_FORMAT_VERSION = 10
 CHECKPOINT_CONFIG_KEYS = (
+    "COURSE_ID",
     "GAMMA",
     "GAE_LAMBDA",
     "PPO_CLIP_EPS",
@@ -27,6 +28,12 @@ CHECKPOINT_CONFIG_KEYS = (
     "ACTOR_LEARNING_RATE",
     "CRITIC_LEARNING_RATE",
     "CRITIC_WARMUP_EPISODES",
+    "POLICY_INITIAL_LATENT_STD",
+    "POLICY_MIN_LATENT_STD",
+    "POLICY_MAX_LATENT_STD",
+    "POLICY_EXPLORATION_PRECISE_DISTANCE",
+    "POLICY_NEAR_GATE_EXPLORATION_SCALE",
+    "RESTORE_BEST_ACTOR_ON_REGRESSION",
     "TEACHER_REGULARIZATION_START",
     "TEACHER_REGULARIZATION_EPISODES",
     "MODEL_HIDDEN_SIZE",
@@ -34,6 +41,15 @@ CHECKPOINT_CONFIG_KEYS = (
     "OBSERVATION_POSITION_SCALE",
     "OBSERVATION_LINEAR_SPEED_SCALE",
     "OBSERVATION_ANGULAR_SPEED_SCALE",
+    "SEGMENT_TIME_TARGET_SECONDS",
+    "BASE_TIME_PENALTY",
+    "LATE_TIME_PENALTY",
+    "GATE_ALIGNMENT_APPROACH_DISTANCE",
+    "GATE_ALIGNMENT_REWARD_WEIGHT",
+    "MIN_CENTERED_GATE_REWARD",
+    "MAX_CENTERED_GATE_REWARD",
+    "FAST_GATE_BONUS",
+    "GATE_SPEED_BONUS_WINDOW_SECONDS",
     "TEACHER_MAX_COLLECTIVE_ADJUSTMENT",
     "TEACHER_MAX_DIFFERENTIAL_THRUST",
 )
@@ -88,7 +104,7 @@ def _validate_checkpoint(checkpoint: dict[str, Any], source: Path) -> None:
         )
 
 
-def _training_config_snapshot() -> dict[str, float | int]:
+def _training_config_snapshot() -> dict[str, float | int | str]:
     return {name: getattr(config, name) for name in CHECKPOINT_CONFIG_KEYS}
 
 
@@ -400,8 +416,7 @@ class PPOAgent:
             destination,
         )
 
-    def load(self, source: Path) -> None:
-        """Load pretrained actor and critic weights into a fresh optimizer state."""
+    def _load_compatible_checkpoint(self, source: Path) -> dict[str, Any]:
         checkpoint = torch.load(source, map_location=self.device, weights_only=False)
         _validate_checkpoint(checkpoint, source)
         expected_spec = {
@@ -428,8 +443,28 @@ class PPOAgent:
                 "checkpoint training configuration differs from config.py; "
                 "set ALLOW_CHECKPOINT_CONFIG_MISMATCH=True to override"
             )
+        return checkpoint
+
+    def load(self, source: Path) -> None:
+        """Load pretrained actor and critic weights into fresh optimizers."""
+        checkpoint = self._load_compatible_checkpoint(source)
         self.actor.load_state_dict(checkpoint["actor"])
         self.critic.load_state_dict(checkpoint["critic"])
+        self.actor_optimizer = torch.optim.Adam(
+            self.actor.parameters(), lr=config.ACTOR_LEARNING_RATE
+        )
+        self.critic_optimizer = torch.optim.Adam(
+            self.critic.parameters(), lr=config.CRITIC_LEARNING_RATE
+        )
+
+    def load_actor(self, source: Path) -> None:
+        """Rollback the policy and discard rollout data from the replaced policy."""
+        checkpoint = self._load_compatible_checkpoint(source)
+        self.actor.load_state_dict(checkpoint["actor"])
+        self.actor_optimizer = torch.optim.Adam(
+            self.actor.parameters(), lr=config.ACTOR_LEARNING_RATE
+        )
+        self.buffer.clear()
 
 
 class DronePolicyPlayer:

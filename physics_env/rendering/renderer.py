@@ -27,6 +27,15 @@ def motor_bar_fill_height(command: float, bar_height: int) -> int:
     return int(round(float(np.clip(command, 0.0, 1.0)) * bar_height))
 
 
+def course_status_line(course: Course) -> str:
+    """Format dynamic race progress without assuming a four-gate course."""
+    return (
+        f"target {course.target_index + 1}/{len(course.gates)}   "
+        f"gates {course.valid_crossings}   laps {course.laps}   "
+        f"invalid {course.invalid_crossings}"
+    )
+
+
 class DroneRenderer:
     def __init__(self, width: int, height: int, headless: bool = False) -> None:
         pygame.init()
@@ -165,10 +174,7 @@ class DroneRenderer:
             f"speed {speed:.2f} m/s   upright {up[1]:.3f}",
         ]
         if course is not None:
-            lines.append(
-                f"target {course.target_index + 1}/4   gates {course.valid_crossings}   "
-                f"laps {course.laps}   invalid {course.invalid_crossings}"
-            )
+            lines.append(course_status_line(course))
         if control_mode is not None:
             lines.insert(0, f"control {control_mode}   [Tab: changer]")
         for row, line in enumerate(lines):

@@ -2,7 +2,112 @@ import numpy as np
 import pytest
 
 import config
-from env import ControlMode, DroneEnv, resolve_playback_checkpoint, toggle_control_mode
+from env import (
+    ControlMode,
+    DroneEnv,
+    gate_alignment_potential,
+    gate_centering_fraction,
+    gate_passage_reward,
+    resolve_playback_checkpoint,
+    segment_time_penalty,
+    toggle_control_mode,
+)
+from physics_env import Gate
+
+
+def _orientation_2d(
+    first: np.ndarray,
+    second: np.ndarray,
+    third: np.ndarray,
+) -> float:
+    return float(
+        (second[0] - first[0]) * (third[1] - first[1])
+        - (second[1] - first[1]) * (third[0] - first[0])
+    )
+
+
+def _segments_cross_strictly(
+    first_start: np.ndarray,
+    first_end: np.ndarray,
+    second_start: np.ndarray,
+    second_end: np.ndarray,
+) -> bool:
+    return (
+        _orientation_2d(first_start, first_end, second_start)
+        * _orientation_2d(first_start, first_end, second_end)
+        < 0.0
+        and _orientation_2d(second_start, second_end, first_start)
+        * _orientation_2d(second_start, second_end, first_end)
+        < 0.0
+    )
+
+
+def test_configured_course_is_non_crossing_vertical_s_loop() -> None:
+    expected_centers = np.array(
+        [
+            [-12.0, 2.0, 0.0],
+            [-8.0, 3.2, 8.0],
+            [2.0, 4.6, 10.0],
+            [10.0, 3.8, 6.0],
+            [4.0, 2.2, 0.0],
+            [10.0, 3.0, -6.0],
+            [0.0, 4.8, -10.0],
+            [-10.0, 3.1, -6.0],
+        ],
+        dtype=np.float64,
+    )
+    np.testing.assert_array_equal(config.GATE_CENTERS, expected_centers)
+    assert config.COURSE_ID == "s_loop_8_x2_v1"
+    assert config.COURSE_HORIZONTAL_SCALE == 2.0
+    assert config.OBSERVATION_POSITION_SCALE == 20.0
+    assert config.MAX_HORIZONTAL_DISTANCE >= 30.0
+    assert config.GATE_NORMALS.shape == (8, 3)
+    np.testing.assert_allclose(config.GATE_NORMALS[:, 1], 0.0)
+    np.testing.assert_allclose(np.linalg.norm(config.GATE_NORMALS, axis=1), 1.0)
+
+    tangent_vectors = np.roll(expected_centers, -1, axis=0) - np.roll(
+        expected_centers, 1, axis=0
+    )
+    tangent_vectors[:, 1] = 0.0
+    tangent_vectors /= np.linalg.norm(tangent_vectors, axis=1, keepdims=True)
+    np.testing.assert_allclose(config.GATE_NORMALS, tangent_vectors)
+    assert float(np.min(config.GATE_CENTERS[:, 1] - config.GATE_RADIUS)) > 0.0
+
+    top_view = config.GATE_CENTERS[:, [0, 2]]
+    gate_count = len(top_view)
+    for first_index in range(gate_count):
+        first_end = (first_index + 1) % gate_count
+        for second_index in range(first_index + 1, gate_count):
+            second_end = (second_index + 1) % gate_count
+            if len({first_index, first_end, second_index, second_end}) < 4:
+                continue
+            assert not _segments_cross_strictly(
+                top_view[first_index],
+                top_view[first_end],
+                top_view[second_index],
+                top_view[second_end],
+            )
+
+
+def test_configured_eight_gate_course_completes_lap_in_order() -> None:
+    env = DroneEnv()
+    for gate_index in range(8):
+        gate = env.course.target_gate
+        previous = gate.center - gate.normal * 0.1
+        current = gate.center + gate.normal * 0.1
+        event = env.course.observe_motion(
+            previous,
+            current,
+            current[np.newaxis, :],
+            float(gate_index + 1),
+        )
+        assert event.gate_index == gate_index
+        assert event.reason.value == "valid"
+
+    assert env.course.target_index == 0
+    assert env.course.valid_crossings == 8
+    assert env.course.laps == 1
+    env.close()
 
 
 def test_reset_is_deterministic_and_observation_has_public_shape() -> None:
@@ -10,9 +115,9 @@ def test_reset_is_deterministic_and_observation_has_public_shape() -> None:
     first = env.reset(seed=43)
     env.step(np.ones(4) * 0.3)
     second = env.reset(seed=43)
-    assert first.shape == (31,)
+    assert first.shape == (35,)
     assert first.dtype == np.float32
-    np.testing.assert_allclose(first[-4:], np.full(4, env.hover_command), atol=1e-7)
+    np.testing.assert_allclose(first[27:31], np.full(4, env.hover_command), atol=1e-7)
     np.testing.assert_array_equal(first, second)
     env.close()
 
@@ -21,7 +126,7 @@ def test_step_returns_finite_gymnasium_style_contract() -> None:
     env = DroneEnv(rendering=False, headless=True)
     env.reset(seed=1)
     observation, reward, terminated, truncated, info = env.step(np.ones(4) * env.hover_command)
-    assert observation.shape == (31,)
+    assert observation.shape == (35,)
     assert np.all(np.isfinite(observation))
     assert np.isfinite(reward)
     assert terminated is False
@@ -39,7 +144,10 @@ def test_invalid_action_is_rejected() -> None:
     env.close()
 
 
-def test_equal_hover_commands_keep_level_drone_nearly_stationary() -> None:
+def test_equal_hover_commands_keep_level_drone_nearly_stationary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "STAGNATION_TIMEOUT_STEPS", 121)
     env = DroneEnv(rendering=False, headless=True)
     env.reset(seed=43)
     env.drone.motor_thrusts.fill(env.drone.body.mass * 9.81 / 4.0)
@@ -91,6 +199,26 @@ def test_observation_is_a_normalized_relative_three_gate_chain() -> None:
     np.testing.assert_allclose(
         observation[27:31], env.drone.motor_thrusts / env.drone.max_thrust
     )
+    clearance_points = env._clearance_points()
+    clearance_offsets = clearance_points - current.center
+    projected_offsets = clearance_offsets - np.outer(
+        clearance_offsets @ current.normal,
+        current.normal,
+    )
+    maximum_clearance_radius = float(
+        np.max(np.linalg.norm(projected_offsets, axis=1))
+    )
+    np.testing.assert_allclose(
+        observation[31:34],
+        [
+            current.signed_distance(body.position) / config.OBSERVATION_POSITION_SCALE,
+            current.radial_distance(body.position) / current.radius,
+            (current.radius - maximum_clearance_radius) / current.radius,
+        ],
+        atol=1e-7,
+    )
+    assert observation[33] > 0.0
+    assert observation[34] == pytest.approx(0.0)
     env.close()
 
 
@@ -110,7 +238,7 @@ def test_observation_does_not_change_under_global_translation() -> None:
 
 def test_termination_reasons_are_explicit() -> None:
     env = DroneEnv(rendering=False, headless=True)
-    env.drone.body.position[0] = 21.0
+    env.drone.body.position[0] = config.MAX_HORIZONTAL_DISTANCE + 1.0
     assert env._termination() == (True, "out_of_bounds")
     env.reset()
     env.inverted_steps = 15
@@ -136,7 +264,50 @@ def test_reverse_gate_crossing_terminates_episode_with_penalty() -> None:
     assert not truncated
     assert info["done_reason"] == "reverse_crossing"
     assert info["invalid_crossings"] == 1
+    assert info["invalid_crossing_details"] == {"reverse@G1": 1}
+    assert info["last_crossing_reason"] == "reverse"
+    assert info["start_gate"] == 0
     assert info["target_gate"] == 0
+    assert reward <= config.TERMINAL_PENALTY
+    env.close()
+
+
+def test_clearance_failure_terminates_immediately() -> None:
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    gate = env.course.target_gate
+    env.drone.body.position[:] = (
+        gate.center - gate.normal * 0.02 + np.array([0.0, 1.25, 0.0])
+    )
+    env.drone.body.linear_velocity[:] = gate.normal * 2.0
+
+    _, reward, terminated, truncated, info = env.step(
+        np.full(config.ACTION_SIZE, env.hover_command)
+    )
+
+    assert terminated
+    assert not truncated
+    assert info["done_reason"] == "clearance_failure"
+    assert info["invalid_crossing_details"] == {"clearance@G1": 1}
+    assert reward <= config.TERMINAL_PENALTY
+    env.close()
+
+
+def test_wrong_order_crossing_terminates_immediately() -> None:
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    wrong_gate = env.course.gates[1]
+    env.drone.body.position[:] = wrong_gate.center - wrong_gate.normal * 0.02
+    env.drone.body.linear_velocity[:] = wrong_gate.normal * 2.0
+
+    _, reward, terminated, truncated, info = env.step(
+        np.full(config.ACTION_SIZE, env.hover_command)
+    )
+
+    assert terminated
+    assert not truncated
+    assert info["done_reason"] == "wrong_order_crossing"
+    assert info["invalid_crossing_details"] == {"wrong_order@G2": 1}
     assert reward <= config.TERMINAL_PENALTY
     env.close()
 
@@ -150,6 +321,60 @@ def test_time_limit_sets_truncation_reason(monkeypatch: pytest.MonkeyPatch) -> N
     assert not terminated
     assert truncated
     assert info["done_reason"] == "time_limit"
+    env.close()
+
+
+def test_stagnation_timeout_terminates_episode_without_distance_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "STAGNATION_TIMEOUT_STEPS", 2)
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    action = np.full(4, env.hover_command)
+
+    _, _, first_terminated, _, _ = env.step(action)
+    _, _, second_terminated, second_truncated, info = env.step(action)
+
+    assert not first_terminated
+    assert second_terminated
+    assert not second_truncated
+    assert info["done_reason"] == "stagnation"
+    assert info["steps_without_progress"] == 2
+    env.close()
+
+
+def test_meaningful_target_progress_resets_stagnation_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "STAGNATION_TIMEOUT_STEPS", 2)
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    env.steps_without_progress = 1
+    env.drone.body.linear_velocity[:] = env.course.target_gate.normal * 3.0
+
+    _, _, terminated, _, info = env.step(np.full(4, env.hover_command))
+
+    assert not terminated
+    assert info["steps_without_progress"] == 0
+    env.close()
+
+
+def test_stagnation_timer_is_disarmed_while_far_from_target_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(config, "STAGNATION_TIMEOUT_STEPS", 1)
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    gate = env.course.target_gate
+    env.drone.body.position[:] = (
+        gate.center - gate.normal * (config.STAGNATION_DETECTION_RADIUS + 1.0)
+    )
+    env.best_target_distance = config.STAGNATION_DETECTION_RADIUS + 1.0
+
+    _, _, terminated, _, info = env.step(np.full(4, env.hover_command))
+
+    assert not terminated
+    assert info["steps_without_progress"] == 0
     env.close()
 
 
@@ -175,16 +400,192 @@ def test_reset_randomization_is_seeded_and_curriculum_scaled() -> None:
     env.close()
 
 
-def test_reward_favors_progress_and_valid_gates_over_hovering() -> None:
+def test_randomized_reset_samples_all_segments_even_at_minimum_difficulty() -> None:
+    env = DroneEnv()
+    start_gates: set[int] = set()
+    for offset in range(64):
+        env.reset(seed=config.SEED + offset, randomize=True, difficulty=0.0)
+        start_gates.add(env.start_gate_index)
+
+    assert start_gates == set(range(len(config.GATE_CENTERS)))
+    env.close()
+
+
+def test_reset_can_force_each_configured_target_gate() -> None:
+    env = DroneEnv()
+    for gate_index in range(len(config.GATE_CENTERS)):
+        env.reset(
+            seed=7,
+            randomize=True,
+            difficulty=1.0,
+            target_gate_index=gate_index,
+        )
+        assert env.course.target_index == gate_index
+        assert env.start_gate_index == gate_index
+    with pytest.raises(ValueError, match="target_gate_index"):
+        env.reset(target_gate_index=len(config.GATE_CENTERS))
+    env.close()
+
+
+def test_reward_uses_completed_gate_time_not_instantaneous_progress() -> None:
     env = DroneEnv()
     action = np.full(4, env.hover_command)
     hover_reward = env._reward(action, upright=1.0, terminated=False)
-    env.step_progress = 0.5
+    env.step_progress = 1.0
     progress_reward = env._reward(action, upright=1.0, terminated=False)
-    env.step_valid_crossings = 1
-    gate_reward = env._reward(action, upright=1.0, terminated=False)
-    assert hover_reward < progress_reward < gate_reward
+    env.step_gate_passage_reward = gate_passage_reward(4.0, centering_fraction=1.0)
+    slow_gate_reward = env._reward(action, upright=1.0, terminated=False)
+    env.step_gate_passage_reward = gate_passage_reward(1.0, centering_fraction=1.0)
+    fast_gate_reward = env._reward(action, upright=1.0, terminated=False)
+
+    assert progress_reward == pytest.approx(hover_reward)
+    assert hover_reward < slow_gate_reward < fast_gate_reward
     env.close()
+
+
+def test_segment_time_penalty_grows_quadratically_and_is_bounded() -> None:
+    target = config.SEGMENT_TIME_TARGET_SECONDS
+    base = config.BASE_TIME_PENALTY
+    maximum = base + config.LATE_TIME_PENALTY
+
+    assert segment_time_penalty(0.0) == pytest.approx(base)
+    assert segment_time_penalty(target / 2.0) == pytest.approx(
+        base + config.LATE_TIME_PENALTY * 0.25
+    )
+    assert segment_time_penalty(target) == pytest.approx(maximum)
+    assert segment_time_penalty(target * 10.0) == pytest.approx(maximum)
+    with pytest.raises(ValueError):
+        segment_time_penalty(-1.0)
+    with pytest.raises(ValueError):
+        segment_time_penalty(float("nan"))
+
+
+def test_segment_time_penalty_becomes_material_within_one_second() -> None:
+    assert segment_time_penalty(1.0) >= 0.01
+    assert segment_time_penalty(2.0) >= 0.04
+
+
+def test_gate_alignment_potential_rewards_approach_and_full_clearance() -> None:
+    gate = Gate(
+        center=np.zeros(3),
+        normal=np.array([0.0, 0.0, 1.0]),
+        radius=2.0,
+    )
+    centered_geometry = np.array([[0.0, 0.0, -1.0]])
+    off_center_geometry = np.array([[1.5, 0.0, -1.0]])
+
+    far = gate_alignment_potential(
+        gate,
+        np.array([0.0, 0.0, -config.GATE_ALIGNMENT_APPROACH_DISTANCE]),
+        centered_geometry,
+    )
+    near_centered = gate_alignment_potential(
+        gate,
+        np.array([0.0, 0.0, -1.0]),
+        centered_geometry,
+    )
+    near_off_center = gate_alignment_potential(
+        gate,
+        np.array([1.5, 0.0, -1.0]),
+        off_center_geometry,
+    )
+
+    assert far == pytest.approx(0.0)
+    assert near_centered > near_off_center > far
+
+
+def test_alignment_shaping_cannot_be_farmed_by_an_out_and_back_move() -> None:
+    outward_potential = 0.2
+    inward_potential = 0.8
+    outward_reward = config.GATE_ALIGNMENT_REWARD_WEIGHT * (
+        inward_potential - outward_potential
+    )
+    return_reward = config.GATE_ALIGNMENT_REWARD_WEIGHT * (
+        outward_potential - inward_potential
+    )
+
+    assert outward_reward + return_reward == pytest.approx(0.0)
+
+
+def test_segment_timer_is_observed_and_resets_on_valid_gate() -> None:
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    hover = np.full(config.ACTION_SIZE, env.hover_command)
+
+    observation, _, terminated, _, _ = env.step(hover)
+    assert not terminated
+    assert observation[34] == pytest.approx(
+        config.CONTROL_DT / config.SEGMENT_TIME_TARGET_SECONDS
+    )
+
+    gate = env.course.target_gate
+    env.drone.body.position[:] = gate.center - gate.normal * 0.02
+    env.drone.body.linear_velocity[:] = gate.normal * 2.0
+    observation, _, terminated, _, info = env.step(hover)
+
+    assert not terminated
+    assert info["step_valid_crossings"] == 1
+    assert info["segment_elapsed_seconds"] == pytest.approx(0.0)
+    assert info["gate_centering_fraction"] > 0.99
+    assert observation[34] == pytest.approx(0.0)
+    env.close()
+
+
+def test_gate_passage_reward_is_bounded_and_rejects_bad_times() -> None:
+    assert gate_passage_reward(0.0, centering_fraction=1.0) == pytest.approx(
+        config.MAX_CENTERED_GATE_REWARD + config.FAST_GATE_BONUS
+    )
+    assert gate_passage_reward(
+        config.GATE_SPEED_BONUS_WINDOW_SECONDS,
+        centering_fraction=1.0,
+    ) == pytest.approx(
+        config.MAX_CENTERED_GATE_REWARD
+    )
+    assert gate_passage_reward(
+        config.GATE_SPEED_BONUS_WINDOW_SECONDS * 2.0,
+        centering_fraction=1.0,
+    ) == pytest.approx(config.MAX_CENTERED_GATE_REWARD)
+    with pytest.raises(ValueError):
+        gate_passage_reward(-1.0, centering_fraction=1.0)
+    with pytest.raises(ValueError):
+        gate_passage_reward(float("nan"), centering_fraction=1.0)
+    with pytest.raises(ValueError):
+        gate_passage_reward(1.0, centering_fraction=-0.1)
+    with pytest.raises(ValueError):
+        gate_passage_reward(1.0, centering_fraction=1.1)
+
+
+def test_gate_passage_centering_component_ranges_from_five_to_ten() -> None:
+    gate = Gate(
+        center=np.zeros(3),
+        normal=np.array([0.0, 0.0, 1.0]),
+        radius=2.0,
+    )
+    local_geometry = np.array([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]])
+
+    centered_fraction = gate_centering_fraction(
+        gate,
+        body_position=np.zeros(3),
+        clearance_points=local_geometry,
+    )
+    halfway_fraction = gate_centering_fraction(
+        gate,
+        body_position=np.array([0.75, 0.0, 0.0]),
+        clearance_points=local_geometry + np.array([0.75, 0.0, 0.0]),
+    )
+    edge_fraction = gate_centering_fraction(
+        gate,
+        body_position=np.array([1.5, 0.0, 0.0]),
+        clearance_points=local_geometry + np.array([1.5, 0.0, 0.0]),
+    )
+
+    assert centered_fraction == pytest.approx(1.0)
+    assert halfway_fraction == pytest.approx(0.5)
+    assert edge_fraction == pytest.approx(0.0)
+    slow_time = config.GATE_SPEED_BONUS_WINDOW_SECONDS
+    assert gate_passage_reward(slow_time, edge_fraction) == pytest.approx(5.0)
+    assert gate_passage_reward(slow_time, halfway_fraction) == pytest.approx(7.5)
+    assert gate_passage_reward(slow_time, centered_fraction) == pytest.approx(10.0)
 
 
 def test_playback_checkpoint_prefers_best_and_falls_back_to_latest(tmp_path) -> None:

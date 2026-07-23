@@ -14,6 +14,27 @@ from env import DroneEnv
 from visualization import DataCollector
 
 
+def format_gate_label(gate_index: int) -> str:
+    """Format a zero-based gate index with its world-space center."""
+    center = config.GATE_CENTERS[gate_index]
+    coordinates = ",".join(f"{float(value):g}" for value in center)
+    return f"G{gate_index + 1}({coordinates})"
+
+
+def format_invalid_crossing_details(details: dict[str, int]) -> str:
+    """Format per-cause crossing counts deterministically for one-line logs."""
+    if not details:
+        return "none"
+    return ",".join(f"{key}:{count}" for key, count in sorted(details.items()))
+
+
+def rollout_is_ready(buffer_size: int, target_steps: int) -> bool:
+    """Return whether PPO has a complete rollout, independent of episode ends."""
+    if target_steps < 1:
+        raise ValueError("target_steps must be at least 1")
+    return buffer_size >= target_steps
+
+
 def curriculum_difficulty(episode: int) -> float:
     """Grow reset perturbations from the easy distribution to the full task."""
     if config.CURRICULUM_EPISODES <= 0:
@@ -256,7 +277,7 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
     best_evaluation_score: tuple[float, ...] | None = None
     if config.EVAL_ENABLED:
         initial_evaluation = evaluate_agent(agent, eval_env)
-        collector.add(**initial_evaluation)
+        initial_evaluation_score = evaluation_score(initial_evaluation)
         if pretrained_loaded and config.BEST_CHECKPOINT_PATH.is_file():
             best_agent = PPOAgent(
                 config.OBSERVATION_SIZE,
@@ -265,10 +286,21 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                 device,
             )
             best_agent.load(config.BEST_CHECKPOINT_PATH)
-            best_evaluation_score = evaluation_score(evaluate_agent(best_agent, eval_env))
+            best_evaluation = evaluate_agent(best_agent, eval_env)
+            best_evaluation_score = evaluation_score(best_evaluation)
+            if (
+                config.RESTORE_BEST_ACTOR_ON_REGRESSION
+                and initial_evaluation_score < best_evaluation_score
+            ):
+                agent.load_actor(config.BEST_CHECKPOINT_PATH)
+                initial_evaluation = best_evaluation
+                initial_evaluation_score = best_evaluation_score
+                print("initial_policy_regressed; best actor restored")
         else:
-            best_evaluation_score = evaluation_score(initial_evaluation)
+            best_evaluation_score = initial_evaluation_score
             agent.save(config.BEST_CHECKPOINT_PATH)
+        initial_evaluation["eval_actor_rollback"] = 0.0
+        collector.add(**initial_evaluation)
         print(
             f"baseline_eval_reward={initial_evaluation['eval_reward']:.2f} "
             f"gates_per_min={initial_evaluation['eval_valid_gates_per_minute']:.2f}"
@@ -308,7 +340,7 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                 )
                 episode_reward += reward
                 episode_length += 1
-                if len(agent.buffer) >= config.ROLLOUT_STEPS or terminated or truncated:
+                if rollout_is_ready(len(agent.buffer), config.ROLLOUT_STEPS):
                     bootstrap = 0.0 if terminated else agent.value(next_observation)
                     update_metrics = agent.update(
                         bootstrap,
@@ -344,18 +376,32 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                 config.EVAL_INTERVAL,
             ):
                 evaluation = evaluate_agent(agent, eval_env)
-                collector.add(**evaluation)
+                current_evaluation_score = evaluation_score(evaluation)
+                actor_rollback = False
                 if (
                     best_evaluation_score is None
-                    or evaluation_score(evaluation) > best_evaluation_score
+                    or current_evaluation_score > best_evaluation_score
                 ):
-                    best_evaluation_score = evaluation_score(evaluation)
+                    best_evaluation_score = current_evaluation_score
                     agent.save(config.BEST_CHECKPOINT_PATH)
+                elif (
+                    config.RESTORE_BEST_ACTOR_ON_REGRESSION
+                    and current_evaluation_score < best_evaluation_score
+                ):
+                    agent.load_actor(config.BEST_CHECKPOINT_PATH)
+                    actor_rollback = True
+                evaluation["eval_actor_rollback"] = float(actor_rollback)
+                collector.add(**evaluation)
             print(
                 f"episode={next_episode:04d}/{episodes} reward={episode_reward:9.2f} "
                 f"steps={episode_length:4d} difficulty={difficulty:.2f} "
                 f"gates={info['valid_crossings']} laps={info['laps']} "
-                f"invalid={info['invalid_crossings']} reason={info['done_reason']}"
+                f"start={format_gate_label(int(info['start_gate']))} "
+                f"target={format_gate_label(int(info['target_gate']))} "
+                f"invalid={info['invalid_crossings']} "
+                f"invalid_details={format_invalid_crossing_details(info['invalid_crossing_details'])} "
+                f"stalled={float(info['steps_without_progress']) / config.CONTROL_HZ:.1f}s "
+                f"reason={info['done_reason']}"
             )
             if evaluation is not None:
                 print(
@@ -364,16 +410,33 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                     f"segment={evaluation['eval_mean_segment_seconds']:.2f}s "
                     f"invalid_per_min={evaluation['eval_invalid_crossings_per_minute']:.2f}"
                 )
+                if evaluation["eval_actor_rollback"]:
+                    print("  evaluation_regressed; best actor restored, critic preserved")
             if next_episode % config.PLOT_INTERVAL == 0:
                 collector.save()
             if next_episode % config.SAVE_INTERVAL == 0:
                 agent.save(config.CHECKPOINT_PATH)
+        if len(agent.buffer):
+            bootstrap = 0.0 if terminated else agent.value(observation)
+            final_metrics = agent.update(
+                bootstrap,
+                teacher_regularization_coefficient(episodes),
+                train_actor=True,
+            )
+            if final_metrics:
+                collector.add(**final_metrics)
         agent.save(config.CHECKPOINT_PATH)
         collector.save()
     except KeyboardInterrupt:
+        if (
+            config.EVAL_ENABLED
+            and config.RESTORE_BEST_ACTOR_ON_REGRESSION
+            and config.BEST_CHECKPOINT_PATH.is_file()
+        ):
+            agent.load_actor(config.BEST_CHECKPOINT_PATH)
         agent.save(config.CHECKPOINT_PATH)
         collector.save()
-        print("training interrupted; latest checkpoint saved")
+        print("training interrupted; best actor + current critic saved as latest")
     finally:
         env.close()
         eval_env.close()

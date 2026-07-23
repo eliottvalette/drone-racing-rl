@@ -6,7 +6,7 @@ import pygame
 from env import DroneEnv
 from physics_env.rendering.camera import Camera3D
 from physics_env.rendering.primitives import draw_polyline
-from physics_env.rendering.renderer import motor_bar_fill_height
+from physics_env.rendering.renderer import course_status_line, motor_bar_fill_height
 
 
 def test_camera_projection_movement_and_rotation() -> None:
@@ -41,6 +41,19 @@ def test_motor_bar_fill_height_clips_normalized_commands() -> None:
     assert motor_bar_fill_height(-0.2, bar_height=80) == 0
     assert motor_bar_fill_height(0.5, bar_height=80) == 40
     assert motor_bar_fill_height(1.2, bar_height=80) == 80
+
+
+def test_course_status_uses_dynamic_gate_count() -> None:
+    env = DroneEnv()
+    env.course.target_index = 6
+    env.course.valid_crossings = 13
+    env.course.laps = 1
+    env.course.invalid_crossings = 2
+
+    assert course_status_line(env.course) == (
+        "target 7/8   gates 13   laps 1   invalid 2"
+    )
+    env.close()
 
 
 def test_headless_renderer_draws_complete_scene() -> None:
