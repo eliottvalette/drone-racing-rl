@@ -172,13 +172,22 @@ def test_agent_outputs_direct_motor_targets_and_stores_only_internal_logits() ->
     env.close()
 
 
-def test_device_selection_uses_mps_for_normal_policy(monkeypatch) -> None:
+def test_device_selection_uses_configured_training_device(monkeypatch) -> None:
+    monkeypatch.setattr(config, "TRAIN_DEVICE", "cpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    assert choose_device() == torch.device("cpu")
+
+
+def test_auto_device_selection_can_use_mps(monkeypatch) -> None:
+    monkeypatch.setattr(config, "TRAIN_DEVICE", "auto")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
     assert choose_device() == torch.device("mps")
 
 
 def test_device_selection_keeps_cuda_support(monkeypatch) -> None:
+    monkeypatch.setattr(config, "TRAIN_DEVICE", "auto")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
     assert choose_device() == torch.device("cuda")

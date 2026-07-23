@@ -54,15 +54,13 @@ class DroneActor(nn.Module):
     def forward(self, observations: Tensor) -> Tensor:
         return torch.sigmoid(self.latent_mean(observations))
 
-    def latent_distribution(self, observations: Tensor) -> Independent:
+    def latent_parameters(self, observations: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         mean = self.latent_mean(observations)
         base_standard_deviation = self.log_standard_deviation.exp().clamp(
             config.POLICY_MIN_LATENT_STD,
             config.POLICY_MAX_LATENT_STD,
         )
-        plane_distance = (
-            observations[..., 31].abs() * config.OBSERVATION_POSITION_SCALE
-        )
+        plane_distance = observations[..., 31].abs() * config.OBSERVATION_POSITION_SCALE
         distance_fraction = torch.clamp(
             plane_distance / config.POLICY_EXPLORATION_PRECISE_DISTANCE,
             0.0,
@@ -75,6 +73,10 @@ class DroneActor(nn.Module):
             base_standard_deviation.expand_as(mean)
             * exploration_scale.unsqueeze(-1)
         )
+        return mean, standard_deviation, standard_deviation.log()
+
+    def latent_distribution(self, observations: Tensor) -> Independent:
+        mean, standard_deviation, _ = self.latent_parameters(observations)
         return Independent(Normal(mean, standard_deviation), 1)
 
     def deterministic(self, observations: Tensor) -> Tensor:

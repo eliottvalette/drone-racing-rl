@@ -41,6 +41,8 @@ class Drone:
             ],
             dtype=np.float64,
         )
+        self.rotor_x_offsets = self.rotor_positions_body[:, 0]
+        self.rotor_z_offsets = self.rotor_positions_body[:, 2]
         self.spin_directions = np.array([1.0, -1.0, 1.0, -1.0], dtype=np.float64)
         self.motor_commands = np.zeros(4, dtype=np.float64)
         self.motor_thrusts = np.zeros(4, dtype=np.float64)
@@ -68,19 +70,20 @@ class Drone:
     def apply_propulsion(self) -> None:
         rotation = self.body.rotation_matrix
         local_up = rotation[:, 1]
-        for rotor_position_body, spin, thrust in zip(
-            self.rotor_positions_body,
-            self.spin_directions,
-            self.motor_thrusts,
-            strict=False,
-        ):
-            point_world = self.body.position + rotation @ rotor_position_body
-            self.body.apply_force(local_up * thrust, point_world)
-            yaw_torque_body = np.array(
-                [0.0, spin * self.yaw_torque_coefficient * thrust, 0.0],
-                dtype=np.float64,
-            )
-            self.body.apply_torque(rotation @ yaw_torque_body)
+        total_thrust = float(np.sum(self.motor_thrusts))
+        torque_body = np.array(
+            [
+                -float(self.rotor_z_offsets @ self.motor_thrusts),
+                self.yaw_torque_coefficient
+                * float(self.spin_directions @ self.motor_thrusts),
+                float(self.rotor_x_offsets @ self.motor_thrusts),
+            ],
+            dtype=np.float64,
+        )
+        self.body.apply_force_and_torque_trusted(
+            local_up * total_thrust,
+            rotation @ torque_body,
+        )
 
     def reset(self) -> None:
         self.motor_commands.fill(0.0)

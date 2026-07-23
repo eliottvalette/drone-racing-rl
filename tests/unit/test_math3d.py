@@ -1,6 +1,8 @@
 import numpy as np
+import pytest
 
 from physics_env.math3d import (
+    cross3,
     integrate_quaternion,
     quaternion_from_euler,
     quaternion_to_matrix,
@@ -30,4 +32,7 @@ def test_quaternion_integration_preserves_norm() -> None:
     assert np.linalg.norm(quaternion) == pytest.approx(1.0, abs=1e-12)
 
 
-import pytest
+def test_cross3_matches_numpy_cross_for_valid_vectors() -> None:
+    left = np.array([1.0, 2.0, 3.0])
+    right = np.array([-4.0, 5.0, -6.0])
+    np.testing.assert_allclose(cross3(left, right), np.cross(left, right))

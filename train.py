@@ -609,34 +609,38 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
         eval_env.close()
 
 
-def run_training_with_optional_profile() -> None:
+def save_profile_outputs(profiler: cProfile.Profile) -> None:
+    config.VISUALIZATION_DIR.mkdir(parents=True, exist_ok=True)
+    profile_path = config.VISUALIZATION_DIR / "snakeviz_training_profile.prof"
+    summary_path = config.VISUALIZATION_DIR / "snakeviz_training_profile.txt"
+    profiler.dump_stats(profile_path)
+    stream = io.StringIO()
+    (
+        pstats.Stats(profiler, stream=stream)
+        .strip_dirs()
+        .sort_stats("cumtime")
+        .print_stats()
+    )
+    summary_path.write_text(stream.getvalue(), encoding="utf-8")
+    print(
+        f"profile_saved={profile_path} profile_summary={summary_path} "
+        f"open_with='snakeviz {profile_path}'"
+    )
+
+
+def main() -> None:
     if not config.PROFILE:
         train()
         return
 
     profiler = cProfile.Profile()
+    profiler.enable()
     try:
-        profiler.enable()
         train()
     finally:
         profiler.disable()
-        config.VISUALIZATION_DIR.mkdir(parents=True, exist_ok=True)
-        profile_path = config.VISUALIZATION_DIR / "snakeviz_training_profile.prof"
-        summary_path = config.VISUALIZATION_DIR / "snakeviz_training_profile.txt"
-        profiler.dump_stats(profile_path)
-        stream = io.StringIO()
-        (
-            pstats.Stats(profiler, stream=stream)
-            .strip_dirs()
-            .sort_stats("cumtime")
-            .print_stats(80)
-        )
-        summary_path.write_text(stream.getvalue(), encoding="utf-8")
-        print(
-            f"profile_saved={profile_path} profile_summary={summary_path} "
-            f"open_with='snakeviz {profile_path}'"
-        )
+        save_profile_outputs(profiler)
 
 
 if __name__ == "__main__":
-    run_training_with_optional_profile()
+    main()

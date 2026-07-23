@@ -39,6 +39,27 @@ def test_off_center_force_generates_cross_product_torque() -> None:
     np.testing.assert_allclose(body.torque_accumulator, [0.0, 2.0, 0.0])
 
 
+def test_combined_force_and_torque_matches_separate_accumulation() -> None:
+    separate = make_body()
+    combined = make_body()
+    force = np.array([1.0, 2.0, 3.0])
+    torque = np.array([-0.5, 0.25, 0.75])
+
+    separate.apply_force(force)
+    separate.apply_torque(torque)
+    combined.apply_force_and_torque(force, torque)
+
+    np.testing.assert_allclose(combined.force_accumulator, separate.force_accumulator)
+    np.testing.assert_allclose(combined.torque_accumulator, separate.torque_accumulator)
+
+
+def test_local_vertices_are_cached_but_not_externally_mutable() -> None:
+    body = make_body()
+    vertices = body.local_vertices()
+    vertices.fill(99.0)
+    assert not np.all(body.local_vertices() == 99.0)
+
+
 def test_semi_implicit_free_fall_matches_discrete_solution() -> None:
     body = make_body()
     dt = 1.0 / 240.0

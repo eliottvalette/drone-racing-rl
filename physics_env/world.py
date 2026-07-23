@@ -34,7 +34,7 @@ class PhysicsWorld:
         self.angular_drag = float(angular_drag)
 
     def step(self) -> None:
-        self.body.integrate(
+        self.body.integrate_trusted(
             dt=self.dt,
             gravity=self.gravity,
             linear_drag=self.linear_drag,

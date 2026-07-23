@@ -471,7 +471,7 @@ def test_segment_time_penalty_grows_quadratically_and_is_bounded() -> None:
     base = config.BASE_TIME_PENALTY
     maximum = base + config.LATE_TIME_PENALTY
 
-    assert config.LATE_TIME_PENALTY == pytest.approx(0.080)
+    assert pytest.approx(0.080) == config.LATE_TIME_PENALTY
     assert segment_time_penalty(0.0) == pytest.approx(base)
     assert segment_time_penalty(target / 2.0) == pytest.approx(
         base + config.LATE_TIME_PENALTY * 0.25

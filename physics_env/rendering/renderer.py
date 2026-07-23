@@ -24,7 +24,7 @@ def motor_bar_fill_height(command: float, bar_height: int) -> int:
     """Convert a normalized motor command to a clipped vertical fill height."""
     if bar_height < 1:
         raise ValueError("bar_height must be at least 1")
-    return int(round(float(np.clip(command, 0.0, 1.0)) * bar_height))
+    return round(float(np.clip(command, 0.0, 1.0)) * bar_height)
 
 
 def course_status_line(course: Course) -> str:

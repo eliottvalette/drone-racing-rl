@@ -22,6 +22,9 @@ def test_actor_exposes_four_bounded_motor_thrust_targets() -> None:
     logits = distribution.sample()
     assert logits.shape == (8, 4)
     assert torch.isfinite(distribution.log_prob(logits)).all()
+    mean, standard_deviation, log_standard_deviation = actor.latent_parameters(observations)
+    torch.testing.assert_close(mean, actor.latent_mean(observations))
+    torch.testing.assert_close(standard_deviation.log(), log_standard_deviation)
 
 
 def test_actor_deterministic_output_is_motor_thrust_not_control_axes() -> None:
@@ -44,6 +47,7 @@ def test_actor_reduces_exploration_smoothly_near_gate_plane() -> None:
 
     distribution = actor.latent_distribution(observations)
     standard_deviations = distribution.base_dist.scale.detach().numpy()
+    _, parameter_standard_deviations, _ = actor.latent_parameters(observations)
 
     np.testing.assert_allclose(
         standard_deviations[0],
@@ -60,6 +64,10 @@ def test_actor_reduces_exploration_smoothly_near_gate_plane() -> None:
         atol=1e-7,
     )
     assert np.all(standard_deviations[1] < standard_deviations[0])
+    np.testing.assert_allclose(
+        parameter_standard_deviations.detach().numpy(),
+        standard_deviations,
+    )
 
 
 def test_critic_returns_one_value_per_state() -> None:

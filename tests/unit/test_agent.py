@@ -5,15 +5,21 @@ import pytest
 import torch
 
 import config
-from agent import DronePolicyPlayer, PPOAgent, approximate_kl_divergence
+from agent import (
+    DronePolicyPlayer,
+    PPOAgent,
+    approximate_kl_divergence,
+    normal_entropy,
+    normal_log_probability,
+)
 
 
 def test_discount_horizon_preserves_delayed_gate_credit() -> None:
     four_seconds = 4 * config.CONTROL_HZ
     eight_seconds = 8 * config.CONTROL_HZ
 
-    assert config.GAMMA == pytest.approx(0.997)
-    assert config.GAE_LAMBDA == pytest.approx(0.97)
+    assert pytest.approx(0.997) == config.GAMMA
+    assert pytest.approx(0.97) == config.GAE_LAMBDA
     assert config.GAMMA**four_seconds >= 0.69
     assert config.GAMMA**eight_seconds >= 0.48
 
@@ -108,7 +114,9 @@ def test_critic_warmup_updates_value_without_moving_pretrained_actor(
     monkeypatch.setattr(config, "PPO_EPOCHS", 1)
     agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
     observation = np.zeros(config.OBSERVATION_SIZE, dtype=np.float32)
-    actor_before = {name: value.detach().clone() for name, value in agent.actor.state_dict().items()}
+    actor_before = {
+        name: value.detach().clone() for name, value in agent.actor.state_dict().items()
+    }
     critic_before = {
         name: value.detach().clone() for name, value in agent.critic.state_dict().items()
     }
@@ -140,3 +148,22 @@ def test_kl_estimator_is_zero_for_same_policy_and_positive_for_shift() -> None:
     assert approximate_kl_divergence(old, old).item() == pytest.approx(0.0)
     shifted = approximate_kl_divergence(old, old + 0.5)
     assert shifted.item() > 0.0
+
+
+def test_manual_normal_math_matches_torch_distribution() -> None:
+    mean = torch.tensor([[0.1, -0.2, 0.3, -0.4], [0.0, 0.2, -0.1, 0.5]])
+    standard_deviation = torch.tensor([[0.2, 0.3, 0.4, 0.5], [0.6, 0.7, 0.8, 0.9]])
+    actions = torch.tensor([[0.2, -0.1, 0.0, -0.7], [0.3, 0.1, -0.2, 0.4]])
+    distribution = torch.distributions.Independent(
+        torch.distributions.Normal(mean, standard_deviation),
+        1,
+    )
+
+    torch.testing.assert_close(
+        normal_log_probability(actions, mean, standard_deviation.log()),
+        distribution.log_prob(actions),
+    )
+    torch.testing.assert_close(
+        normal_entropy(standard_deviation.log()),
+        distribution.entropy(),
+    )

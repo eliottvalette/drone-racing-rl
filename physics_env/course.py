@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
 import numpy as np
 from numpy.typing import NDArray
 
-from .math3d import as_vector3
+from .math3d import as_vector3, norm3
 
 
 class CrossingKind(str, Enum):
@@ -50,7 +52,7 @@ class Gate:
     def radial_distance(self, point: NDArray[np.floating]) -> float:
         offset = as_vector3(point) - self.center
         in_plane = offset - (offset @ self.normal) * self.normal
-        return float(np.linalg.norm(in_plane))
+        return norm3(in_plane)
 
     def contains_all(self, points: NDArray[np.floating]) -> bool:
         return self.clearance_margin(points) >= 0.0
@@ -60,9 +62,13 @@ class Gate:
         geometry = np.asarray(points, dtype=np.float64)
         if geometry.ndim != 2 or geometry.shape[1] != 3 or not np.all(np.isfinite(geometry)):
             raise ValueError("Clearance geometry must have finite shape (N, 3)")
+        return self.clearance_margin_trusted(geometry)
+
+    def clearance_margin_trusted(self, geometry: NDArray[np.float64]) -> float:
+        """Return radial room for already validated clearance geometry."""
         offsets = geometry - self.center
         projected = offsets - np.outer(offsets @ self.normal, self.normal)
-        maximum_radius = float(np.max(np.linalg.norm(projected, axis=1)))
+        maximum_radius = float(np.sqrt(np.max(np.einsum("ij,ij->i", projected, projected))))
         return self.radius - maximum_radius
 
 
@@ -84,6 +90,9 @@ class Course:
         if miss_margin < 0.0 or not np.isfinite(miss_margin):
             raise ValueError("miss_margin must be finite and non-negative")
         self.gates = gates
+        self.gate_centers = np.asarray([gate.center for gate in gates], dtype=np.float64)
+        self.gate_normals = np.asarray([gate.normal for gate in gates], dtype=np.float64)
+        self.gate_radii = np.asarray([gate.radius for gate in gates], dtype=np.float64)
         self.miss_margin = float(miss_margin)
         self.reset()
 
@@ -116,16 +125,52 @@ class Course:
         clearance_points: NDArray[np.floating],
         simulation_time: float,
     ) -> CrossingEvent:
-        previous = as_vector3(previous_center)
-        current = as_vector3(current_center)
+        return self.observe_motion_lazy(
+            previous_center,
+            current_center,
+            lambda: clearance_points,
+            simulation_time,
+        )
+
+    def observe_motion_lazy(
+        self,
+        previous_center: NDArray[np.floating],
+        current_center: NDArray[np.floating],
+        clearance_points_factory: Callable[[], NDArray[np.floating]],
+        simulation_time: float,
+    ) -> CrossingEvent:
+        previous = np.asarray(previous_center, dtype=np.float64)
+        current = np.asarray(current_center, dtype=np.float64)
+        if previous.shape != (3,) or current.shape != (3,):
+            raise ValueError("Motion centers must be 3D vectors")
         for gate_index, gate in enumerate(self.gates):
-            previous_distance = gate.signed_distance(previous)
-            current_distance = gate.signed_distance(current)
+            gate_center = self.gate_centers[gate_index]
+            gate_normal = self.gate_normals[gate_index]
+            previous_distance = float(
+                (previous[0] - gate_center[0]) * gate_normal[0]
+                + (previous[1] - gate_center[1]) * gate_normal[1]
+                + (previous[2] - gate_center[2]) * gate_normal[2]
+            )
+            current_x = current[0] - gate_center[0]
+            current_y = current[1] - gate_center[1]
+            current_z = current[2] - gate_center[2]
+            current_distance = float(
+                current_x * gate_normal[0]
+                + current_y * gate_normal[1]
+                + current_z * gate_normal[2]
+            )
             forward = previous_distance < 0.0 <= current_distance
             reverse = previous_distance > 0.0 >= current_distance
             if not (forward or reverse):
                 continue
-            if gate.radial_distance(current) > gate.radius + self.miss_margin:
+            radial_squared = (
+                current_x * current_x
+                + current_y * current_y
+                + current_z * current_z
+                - current_distance * current_distance
+            )
+            radial_distance = math.sqrt(max(0.0, float(radial_squared)))
+            if radial_distance > self.gate_radii[gate_index] + self.miss_margin:
                 if forward and gate_index == self.target_index:
                     self.invalid_crossings += 1
                     return CrossingEvent(
@@ -148,7 +193,7 @@ class Course:
                     gate_index=gate_index,
                     reason=CrossingReason.WRONG_ORDER,
                 )
-            if not gate.contains_all(clearance_points):
+            if gate.clearance_margin_trusted(clearance_points_factory()) < 0.0:
                 self.invalid_crossings += 1
                 return CrossingEvent(
                     kind=CrossingKind.INVALID,

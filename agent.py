@@ -15,6 +15,7 @@ import config
 from model import DroneActor, DroneCritic
 
 CHECKPOINT_FORMAT_VERSION = 12
+LOG_TWO_PI = float(np.log(2.0 * np.pi))
 CHECKPOINT_CONFIG_KEYS = (
     "COURSE_ID",
     "GAMMA",
@@ -36,6 +37,7 @@ CHECKPOINT_CONFIG_KEYS = (
     "RESTORE_BEST_ACTOR_ON_REGRESSION",
     "TEACHER_REGULARIZATION_START",
     "TEACHER_REGULARIZATION_EPISODES",
+    "TRAIN_DEVICE",
     "MODEL_HIDDEN_SIZE",
     "OBSERVATION_SIZE",
     "OBSERVATION_POSITION_SCALE",
@@ -81,6 +83,9 @@ class RolloutBuffer:
 
 
 def choose_device() -> torch.device:
+    configured_device = config.TRAIN_DEVICE.lower()
+    if configured_device != "auto":
+        return torch.device(configured_device)
     if torch.cuda.is_available():
         return torch.device("cuda")
     if torch.backends.mps.is_available():
@@ -94,6 +99,15 @@ def approximate_kl_divergence(
     """Return the non-negative Schulman approximation of reverse KL."""
     log_ratio = new_log_probabilities - old_log_probabilities
     return ((torch.exp(log_ratio) - 1.0) - log_ratio).mean()
+
+
+def normal_log_probability(actions: Tensor, mean: Tensor, log_standard_deviation: Tensor) -> Tensor:
+    normalized = (actions - mean) / log_standard_deviation.exp()
+    return (-0.5 * (normalized.square() + 2.0 * log_standard_deviation + LOG_TWO_PI)).sum(-1)
+
+
+def normal_entropy(log_standard_deviation: Tensor) -> Tensor:
+    return (log_standard_deviation + 0.5 * (1.0 + LOG_TWO_PI)).sum(-1)
 
 
 def _validate_checkpoint(checkpoint: dict[str, Any], source: Path) -> None:
@@ -161,21 +175,38 @@ class PPOAgent:
     ) -> tuple[NDArray[np.float32], dict[str, float | NDArray[np.float32]]]:
         observation_tensor = self._observation_tensor(observation)
         with torch.no_grad():
-            distribution = self.actor.latent_distribution(observation_tensor)
+            mean, standard_deviation, log_standard_deviation = self.actor.latent_parameters(
+                observation_tensor
+            )
             action_logits = (
-                self.actor.latent_mean(observation_tensor)
+                mean
                 if deterministic
-                else distribution.sample()
+                else mean + standard_deviation * torch.randn_like(standard_deviation)
             )
             motor_action = torch.sigmoid(action_logits)
-            log_probability = distribution.log_prob(action_logits)
+            log_probability = normal_log_probability(
+                action_logits,
+                mean,
+                log_standard_deviation,
+            )
             value = self.critic(observation_tensor)
-            entropy = distribution.entropy()
-        return motor_action.squeeze(0).cpu().numpy().astype(np.float32), {
-            "policy_logits": action_logits.squeeze(0).cpu().numpy().astype(np.float32),
-            "log_probability": float(log_probability.item()),
-            "value": float(value.item()),
-            "entropy": float(entropy.item()),
+            entropy = normal_entropy(log_standard_deviation)
+            action_arrays = (
+                torch.stack((motor_action.squeeze(0), action_logits.squeeze(0)))
+                .cpu()
+                .numpy()
+                .astype(np.float32)
+            )
+            scalar_values = (
+                torch.stack((log_probability.squeeze(0), value.squeeze(0), entropy.squeeze(0)))
+                .cpu()
+                .numpy()
+            )
+        return action_arrays[0], {
+            "policy_logits": action_arrays[1],
+            "log_probability": float(scalar_values[0]),
+            "value": float(scalar_values[1]),
+            "entropy": float(scalar_values[2]),
         }
 
     def value(self, observation: NDArray[np.floating]) -> float:
@@ -323,8 +354,15 @@ class PPOAgent:
             permutation = torch.randperm(rollout_length, device=self.device)
             for start in range(0, rollout_length, minibatch_size):
                 indices = permutation[start : start + minibatch_size]
-                distribution = self.actor.latent_distribution(observations[indices])
-                log_probabilities = distribution.log_prob(action_logits[indices])
+                mean, _, log_standard_deviation = self.actor.latent_parameters(
+                    observations[indices]
+                )
+                selected_action_logits = action_logits[indices]
+                log_probabilities = normal_log_probability(
+                    selected_action_logits,
+                    mean,
+                    log_standard_deviation,
+                )
                 ratios = torch.exp(log_probabilities - old_log_probabilities[indices])
                 unclipped = ratios * advantages_tensor[indices]
                 clipped = (
@@ -335,12 +373,12 @@ class PPOAgent:
                     )
                     * advantages_tensor[indices]
                 )
-                entropy = distribution.entropy().mean()
+                entropy = normal_entropy(log_standard_deviation).mean()
                 actor_loss = (
                     -torch.min(unclipped, clipped).mean() - config.ENTROPY_COEFFICIENT * entropy
                 )
                 teacher_loss = torch.nn.functional.mse_loss(
-                    self.actor.deterministic(observations[indices]),
+                    torch.sigmoid(mean),
                     reference_actions[indices],
                 )
                 actor_loss += teacher_coefficient * teacher_loss
@@ -362,9 +400,14 @@ class PPOAgent:
 
                 with torch.no_grad():
                     if train_actor:
-                        updated_log_probabilities = self.actor.latent_distribution(
-                            observations[indices]
-                        ).log_prob(action_logits[indices])
+                        updated_mean, _, updated_log_standard_deviation = (
+                            self.actor.latent_parameters(observations[indices])
+                        )
+                        updated_log_probabilities = normal_log_probability(
+                            selected_action_logits,
+                            updated_mean,
+                            updated_log_standard_deviation,
+                        )
                         approximate_kl = approximate_kl_divergence(
                             old_log_probabilities[indices],
                             updated_log_probabilities,

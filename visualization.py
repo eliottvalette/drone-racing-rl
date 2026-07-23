@@ -120,24 +120,32 @@ class DataCollector:
             axis.set_facecolor("#0e1117")
             return
         x = np.arange(len(labels), dtype=np.float64)
-        width = 0.42
-        axis.bar(
-            x - width / 2.0,
+        axis.plot(
+            x,
             early_values,
-            width,
+            linewidth=2.2,
             label="First 5%",
             color="#60A5FA",
         )
-        axis.bar(
-            x + width / 2.0,
+        axis.plot(
+            x,
             late_values,
-            width,
+            linewidth=2.2,
             label="Last 5%",
             color="#80ED99",
         )
+        axis.fill_between(x, early_values, alpha=0.12, color="#60A5FA")
+        axis.fill_between(x, late_values, alpha=0.12, color="#80ED99")
         axis.set_ylabel("m/s")
         axis.set_xticks(x)
         axis.set_xticklabels(labels, rotation=65, ha="right", fontsize=7)
+        for boundary in range(TRACK_QUARTERS_PER_SEGMENT, len(labels), TRACK_QUARTERS_PER_SEGMENT):
+            axis.axvline(
+                boundary - 0.5,
+                color="#FFD166",
+                linewidth=0.8,
+                alpha=0.45,
+            )
         axis.legend(facecolor="#0e1117", edgecolor="#55606e")
         axis.grid(axis="y", alpha=0.25, color="#2a3340")
         axis.set_facecolor("#0e1117")

@@ -72,15 +72,17 @@ def gate_alignment_potential(
     clearance_points: NDArray[np.floating],
 ) -> float:
     """Score bounded progress toward reaching the gate plane with full clearance."""
+    body_center = np.asarray(body_position, dtype=np.float64)
+    geometry = np.asarray(clearance_points, dtype=np.float64)
     approach_progress = np.clip(
         1.0
-        + gate.signed_distance(body_position)
+        + float((body_center - gate.center) @ gate.normal)
         / config.GATE_ALIGNMENT_APPROACH_DISTANCE,
         0.0,
         1.0,
     )
     normalized_clearance = np.clip(
-        gate.clearance_margin(clearance_points) / gate.radius,
+        gate.clearance_margin_trusted(geometry) / gate.radius,
         -1.0,
         1.0,
     )
@@ -108,12 +110,14 @@ def gate_centering_fraction(
         local_offsets @ gate.normal,
         gate.normal,
     )
-    drone_radius = float(np.max(np.linalg.norm(projected_local_offsets, axis=1)))
+    drone_radius = float(
+        np.sqrt(np.max(np.einsum("ij,ij->i", projected_local_offsets, projected_local_offsets)))
+    )
     maximum_clearance = gate.radius - drone_radius
     if maximum_clearance <= 1e-12:
         return 0.0
     return float(
-        np.clip(gate.clearance_margin(geometry) / maximum_clearance, 0.0, 1.0)
+        np.clip(gate.clearance_margin_trusted(geometry) / maximum_clearance, 0.0, 1.0)
     )
 
 
@@ -177,6 +181,7 @@ class DroneEnv:
         self.steps_without_progress = 0
         self.drone: Drone
         self.world: PhysicsWorld
+        self._clearance_geometry = np.empty((12, 3), dtype=np.float64)
         self._build_world()
         self.best_target_distance = float(
             np.linalg.norm(self.course.target_gate.center - self.drone.body.position)
@@ -340,11 +345,18 @@ class DroneEnv:
             simulation_time = (
                 self.step_count * config.PHYSICS_SUBSTEPS + substep + 1
             ) * config.PHYSICS_DT
-            clearance_points = self._clearance_points()
-            event = self.course.observe_motion(
+            clearance_points: NDArray[np.float64] | None = None
+
+            def clearance_points_for_crossing() -> NDArray[np.float64]:
+                nonlocal clearance_points
+                if clearance_points is None:
+                    clearance_points = self._clearance_points()
+                return clearance_points
+
+            event = self.course.observe_motion_lazy(
                 previous_center,
                 self.drone.body.position,
-                clearance_points,
+                clearance_points_for_crossing,
                 simulation_time,
             )
             if event.kind is CrossingKind.VALID:
@@ -356,7 +368,7 @@ class DroneEnv:
                 self.step_gate_centering_fraction = gate_centering_fraction(
                     target_before_step,
                     self.drone.body.position,
-                    clearance_points,
+                    clearance_points_for_crossing(),
                 )
                 self.step_gate_passage_reward += gate_passage_reward(
                     event.segment_time,
@@ -466,8 +478,12 @@ class DroneEnv:
 
     def _clearance_points(self) -> NDArray[np.float64]:
         body = self.drone.body
-        rotor_points = self.drone.rotor_positions_body @ body.rotation_matrix.T + body.position
-        return np.vstack((body.world_vertices(), rotor_points))
+        rotation = body.rotation_matrix
+        body.write_world_vertices_trusted(self._clearance_geometry[:8])
+        self._clearance_geometry[8:] = (
+            self.drone.rotor_positions_body @ rotation.T + body.position
+        )
+        return self._clearance_geometry
 
     @property
     def segment_elapsed_seconds(self) -> float:
@@ -479,7 +495,11 @@ class DroneEnv:
         target = self.course.target_gate
         following = self.course.next_gate
         future = self.course.next_next_gate
-        target_clearance_margin = target.clearance_margin(self._clearance_points())
+        target_clearance_margin = target.clearance_margin_trusted(self._clearance_points())
+        target_offset = body.position - target.center
+        target_signed_distance = float(target_offset @ target.normal)
+        target_in_plane = target_offset - target_signed_distance * target.normal
+        target_radial_distance = float(np.sqrt(target_in_plane @ target_in_plane))
         gravity_norm = float(np.linalg.norm(config.GRAVITY))
         if gravity_norm <= 1e-12:
             raise RuntimeError("Observation requires non-zero gravity")
@@ -501,9 +521,8 @@ class DroneEnv:
                 self.drone.motor_thrusts / self.drone.max_thrust,
                 np.array(
                     [
-                        target.signed_distance(body.position)
-                        / config.OBSERVATION_POSITION_SCALE,
-                        target.radial_distance(body.position) / target.radius,
+                        target_signed_distance / config.OBSERVATION_POSITION_SCALE,
+                        target_radial_distance / target.radius,
                         target_clearance_margin / target.radius,
                         min(
                             self.segment_elapsed_seconds
@@ -530,7 +549,7 @@ class DroneEnv:
             "upright": upright,
             "motor_commands": self.drone.motor_commands.copy(),
             "motor_thrusts": self.drone.motor_thrusts.copy(),
-            "contact_count": int(len(self.world.contact_solver.active_contact_indices)),
+            "contact_count": len(self.world.contact_solver.active_contact_indices),
             "start_gate": self.start_gate_index,
             "target_gate": self.course.target_index,
             "valid_crossings": self.course.valid_crossings,

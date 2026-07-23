@@ -20,6 +20,40 @@ def as_vector3(value: NDArray[np.floating] | list[float] | tuple[float, ...]) ->
     return vector.copy()
 
 
+def cross3(left: NDArray[np.floating], right: NDArray[np.floating]) -> Vector:
+    """Return the 3D cross product for already validated hot-path vectors."""
+    return np.array(
+        [
+            left[1] * right[2] - left[2] * right[1],
+            left[2] * right[0] - left[0] * right[2],
+            left[0] * right[1] - left[1] * right[0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def norm3(value: NDArray[np.floating]) -> float:
+    """Return the Euclidean norm for an already validated 3D vector."""
+    return math.sqrt(float(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]))
+
+
+def normalize_quaternion_components(
+    w: float,
+    x: float,
+    y: float,
+    z: float,
+) -> Vector:
+    """Normalize explicit quaternion components."""
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if not math.isfinite(norm) or norm <= 1e-15:
+        raise ValueError("Quaternion must have a finite, non-zero norm")
+    inverse_norm = 1.0 / norm
+    return np.array(
+        [w * inverse_norm, x * inverse_norm, y * inverse_norm, z * inverse_norm],
+        dtype=np.float64,
+    )
+
+
 def normalize_quaternion(quaternion: NDArray[np.floating]) -> Vector:
     """Normalize a quaternion, rejecting degenerate or non-finite values."""
     result = np.asarray(quaternion, dtype=np.float64)
@@ -67,6 +101,16 @@ def quaternion_from_euler(roll: float, pitch: float, yaw: float) -> Vector:
 def quaternion_to_matrix(quaternion: NDArray[np.floating]) -> NDArray[np.float64]:
     """Convert a body-to-world quaternion into a rotation matrix."""
     w, x, y, z = normalize_quaternion(quaternion)
+    return quaternion_components_to_matrix(w, x, y, z)
+
+
+def quaternion_components_to_matrix(
+    w: float,
+    x: float,
+    y: float,
+    z: float,
+) -> NDArray[np.float64]:
+    """Convert already normalized quaternion components into a rotation matrix."""
     return np.array(
         [
             [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
@@ -93,3 +137,32 @@ def integrate_quaternion(
     axis = omega / speed
     delta = np.concatenate(([math.cos(half_angle)], axis * math.sin(half_angle)))
     return normalize_quaternion(quaternion_multiply(delta, quaternion))
+
+
+def integrate_quaternion_trusted(
+    quaternion: NDArray[np.floating],
+    angular_velocity_world: NDArray[np.floating],
+    dt: float,
+) -> Vector:
+    """Integrate an already validated quaternion and 3D angular velocity."""
+    speed = norm3(angular_velocity_world)
+    if speed <= 1e-15 or dt == 0.0:
+        return normalize_quaternion_components(
+            float(quaternion[0]),
+            float(quaternion[1]),
+            float(quaternion[2]),
+            float(quaternion[3]),
+        )
+    half_angle = 0.5 * speed * dt
+    scale = math.sin(half_angle) / speed
+    dw = math.cos(half_angle)
+    dx = float(angular_velocity_world[0]) * scale
+    dy = float(angular_velocity_world[1]) * scale
+    dz = float(angular_velocity_world[2]) * scale
+    qw, qx, qy, qz = quaternion
+    return normalize_quaternion_components(
+        dw * qw - dx * qx - dy * qy - dz * qz,
+        dw * qx + dx * qw + dy * qz - dz * qy,
+        dw * qy - dx * qz + dy * qw + dz * qx,
+        dw * qz + dx * qy - dy * qx + dz * qw,
+    )
