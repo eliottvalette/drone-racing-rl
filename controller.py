@@ -8,22 +8,67 @@ from numpy.typing import NDArray
 import config
 
 
+def _validated_state(
+    observation: NDArray[np.floating],
+) -> NDArray[np.float64]:
+    state = np.asarray(observation, dtype=np.float64)
+    if state.shape != (config.OBSERVATION_SIZE,) or not np.all(np.isfinite(state)):
+        raise ValueError(f"Expected a finite ({config.OBSERVATION_SIZE},) observation")
+    return state
+
+
+def _smoothstep(value: float) -> float:
+    clipped = float(np.clip(value, 0.0, 1.0))
+    return clipped * clipped * (3.0 - 2.0 * clipped)
+
+
+def teacher_lookahead_target(
+    observation: NDArray[np.floating],
+) -> NDArray[np.float64]:
+    """Blend the current gate exit toward the next gate's entry point."""
+    state = _validated_state(observation)
+    target_local = state[0:3] * config.OBSERVATION_POSITION_SCALE
+    gate_normal_local = state[3:6]
+    next_gate_offset_local = state[6:9] * config.OBSERVATION_POSITION_SCALE
+    next_gate_normal_local = state[9:12]
+
+    current_exit = target_local + gate_normal_local * config.GATE_EXIT_LOOKAHEAD
+    next_entry = (
+        target_local
+        + next_gate_offset_local
+        - next_gate_normal_local * config.GATE_SPAWN_DISTANCE
+    )
+    outgoing = next_entry - current_exit
+    outgoing_norm = float(np.linalg.norm(outgoing))
+    if outgoing_norm <= 1e-8:
+        outgoing = gate_normal_local
+        outgoing_norm = max(float(np.linalg.norm(outgoing)), 1e-8)
+    outgoing /= outgoing_norm
+
+    plane_distance = abs(float(state[31])) * config.OBSERVATION_POSITION_SCALE
+    proximity = _smoothstep(
+        1.0 - plane_distance / config.TEACHER_ANTICIPATION_START_DISTANCE
+    )
+    radial_ratio = max(float(state[32]), 0.0)
+    centering = _smoothstep(
+        1.0 - radial_ratio / config.TEACHER_ANTICIPATION_MAX_RADIAL_RATIO
+    )
+    anticipation = proximity * centering * config.TEACHER_ANTICIPATION_DISTANCE
+    return current_exit + outgoing * anticipation
+
+
 def racing_motor_action(
     observation: NDArray[np.floating],
     hover_command: float,
 ) -> NDArray[np.float32]:
     """Return four direction-aware physical motor targets in ``[0, 1]``."""
-    state = np.asarray(observation, dtype=np.float64)
-    if state.shape != (config.OBSERVATION_SIZE,) or not np.all(np.isfinite(state)):
-        raise ValueError(f"Expected a finite ({config.OBSERVATION_SIZE},) observation")
+    state = _validated_state(observation)
 
-    target_local = state[0:3] * config.OBSERVATION_POSITION_SCALE
-    gate_normal_local = state[3:6]
     local_velocity = state[18:21] * config.OBSERVATION_LINEAR_SPEED_SCALE
     world_up_local = state[21:24]
     local_angular_velocity = state[24:27] * config.OBSERVATION_ANGULAR_SPEED_SCALE
 
-    lookahead_local = target_local + gate_normal_local * config.GATE_EXIT_LOOKAHEAD
+    lookahead_local = teacher_lookahead_target(state)
     direction_norm = max(float(np.linalg.norm(lookahead_local)), 1e-8)
     desired_velocity = config.TEACHER_TARGET_SPEED * lookahead_local / direction_norm
     desired_acceleration = (

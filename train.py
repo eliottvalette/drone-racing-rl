@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import cProfile
+import io
+import pstats
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +14,74 @@ import config
 from agent import PPOAgent, choose_device
 from controller import racing_motor_action
 from env import DroneEnv
-from visualization import DataCollector
+from visualization import (
+    TRACK_QUARTERS_PER_SEGMENT,
+    DataCollector,
+    track_speed_metric_name,
+)
+
+
+class AdaptiveSegmentSampler:
+    """Bias training resets toward weak segments while retaining exploration."""
+
+    def __init__(self, segment_count: int) -> None:
+        if segment_count < 2:
+            raise ValueError("segment_count must be at least 2")
+        if config.SPAWN_MAX_PROBABILITY * segment_count < 1.0:
+            raise ValueError("SPAWN_MAX_PROBABILITY is too small for the segment count")
+        self.segment_count = segment_count
+        self.attempts = np.zeros(segment_count, dtype=np.int64)
+        self.success_rates = np.full(segment_count, 0.5, dtype=np.float64)
+
+    def record(self, segment_index: int, success: bool) -> None:
+        if not 0 <= segment_index < self.segment_count:
+            raise ValueError("segment_index is outside the course")
+        outcome = float(bool(success))
+        alpha = config.SPAWN_SUCCESS_EMA_ALPHA
+        self.success_rates[segment_index] = (
+            (1.0 - alpha) * self.success_rates[segment_index] + alpha * outcome
+        )
+        self.attempts[segment_index] += 1
+
+    def probabilities(self) -> np.ndarray:
+        warming_up = self.attempts < config.SPAWN_WARMUP_ATTEMPTS
+        if np.any(warming_up):
+            probabilities = warming_up.astype(np.float64)
+            return probabilities / probabilities.sum()
+
+        failure_weights = np.maximum(1.0 - self.success_rates, 1e-6) ** (
+            config.SPAWN_FAILURE_WEIGHT_POWER
+        )
+        adaptive = failure_weights / failure_weights.sum()
+        uniform = np.full(self.segment_count, 1.0 / self.segment_count)
+        mixed = (
+            config.SPAWN_UNIFORM_MIX * uniform
+            + (1.0 - config.SPAWN_UNIFORM_MIX) * adaptive
+        )
+        return self._cap_and_redistribute(mixed)
+
+    def sample(self, rng: np.random.Generator) -> tuple[int, float]:
+        probabilities = self.probabilities()
+        segment_index = int(rng.choice(self.segment_count, p=probabilities))
+        return segment_index, float(probabilities[segment_index])
+
+    def _cap_and_redistribute(self, weights: np.ndarray) -> np.ndarray:
+        result = np.zeros(self.segment_count, dtype=np.float64)
+        active = np.ones(self.segment_count, dtype=bool)
+        remaining = 1.0
+        while np.any(active):
+            active_weights = weights[active]
+            proposed = remaining * active_weights / active_weights.sum()
+            over_cap = proposed > config.SPAWN_MAX_PROBABILITY
+            if not np.any(over_cap):
+                result[active] = proposed
+                break
+            active_indices = np.flatnonzero(active)
+            capped_indices = active_indices[over_cap]
+            result[capped_indices] = config.SPAWN_MAX_PROBABILITY
+            active[capped_indices] = False
+            remaining -= config.SPAWN_MAX_PROBABILITY * len(capped_indices)
+        return result / result.sum()
 
 
 def format_gate_label(gate_index: int) -> str:
@@ -107,6 +177,74 @@ def collect_student_teacher_dataset(
                     difficulty=1.0,
                 )
     return np.asarray(observations, dtype=np.float32), np.asarray(targets, dtype=np.float32)
+
+
+def track_quarter_index(
+    position: np.ndarray,
+    target_gate_index: int,
+    gate_centers: np.ndarray,
+) -> int:
+    """Map a position to one of four quarters on the current gate-to-gate segment."""
+    if not 0 <= target_gate_index < len(gate_centers):
+        raise ValueError("target_gate_index is outside the course")
+    current_position = np.asarray(position, dtype=np.float64)
+    centers = np.asarray(gate_centers, dtype=np.float64)
+    if current_position.shape != (3,) or centers.ndim != 2 or centers.shape[1] != 3:
+        raise ValueError("Track speed binning requires finite 3D positions")
+    if not np.all(np.isfinite(current_position)) or not np.all(np.isfinite(centers)):
+        raise ValueError("Track speed binning requires finite 3D positions")
+    start = centers[(target_gate_index - 1) % len(centers)]
+    end = centers[target_gate_index]
+    segment = end - start
+    segment_length_squared = float(segment @ segment)
+    if segment_length_squared <= 1e-12:
+        raise ValueError("Track segment length must be positive")
+    progress = float(
+        np.clip(
+            ((current_position - start) @ segment) / segment_length_squared,
+            0.0,
+            1.0,
+        )
+    )
+    return min(int(progress * TRACK_QUARTERS_PER_SEGMENT), TRACK_QUARTERS_PER_SEGMENT - 1)
+
+
+def add_track_speed_sample(
+    speed_sums: np.ndarray,
+    speed_counts: np.ndarray,
+    info: dict[str, object],
+    gate_centers: np.ndarray,
+) -> None:
+    """Accumulate one speed sample in the matching track segment quarter."""
+    target_gate_index = int(info["target_gate"])
+    quarter_index = track_quarter_index(
+        np.asarray(info["position"], dtype=np.float64),
+        target_gate_index,
+        gate_centers,
+    )
+    speed = float(info["linear_speed"])
+    if not np.isfinite(speed):
+        raise ValueError("linear_speed must be finite")
+    speed_sums[target_gate_index, quarter_index] += speed
+    speed_counts[target_gate_index, quarter_index] += 1
+
+
+def track_speed_episode_metrics(
+    speed_sums: np.ndarray,
+    speed_counts: np.ndarray,
+) -> dict[str, float]:
+    """Return per-quarter episode mean speeds for bins visited at least once."""
+    if speed_sums.shape != speed_counts.shape or speed_sums.ndim != 2:
+        raise ValueError("Track speed accumulators must have the same 2D shape")
+    metrics: dict[str, float] = {}
+    for segment_index in range(speed_sums.shape[0]):
+        for quarter_index in range(speed_sums.shape[1]):
+            count = speed_counts[segment_index, quarter_index]
+            if count > 0:
+                metrics[track_speed_metric_name(segment_index, quarter_index)] = float(
+                    speed_sums[segment_index, quarter_index] / count
+                )
+    return metrics
 
 
 def evaluate_agent(
@@ -308,6 +446,8 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
     else:
         print("evaluation_disabled")
 
+    spawn_sampler = AdaptiveSegmentSampler(len(config.GATE_CENTERS))
+    spawn_rng = np.random.default_rng(config.SEED + 500_000)
     next_episode = 0
     try:
         for episode in range(episodes):
@@ -319,17 +459,36 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                 config.RENDER_TRAINING,
                 config.RENDER_EVERY_N_EPISODES,
             )
+            spawn_target_gate, spawn_probability = spawn_sampler.sample(spawn_rng)
             observation = env.reset(
                 seed=config.SEED + episode,
                 randomize=True,
                 difficulty=difficulty,
+                target_gate_index=spawn_target_gate,
             )
             episode_reward = 0.0
             episode_length = 0
             update_metrics: dict[str, float] = {}
+            track_speed_sums = np.zeros(
+                (len(config.GATE_CENTERS), TRACK_QUARTERS_PER_SEGMENT),
+                dtype=np.float64,
+            )
+            track_speed_counts = np.zeros_like(track_speed_sums, dtype=np.int64)
             for _ in range(config.MAX_EPISODE_STEPS):
+                attempted_segment = env.course.target_index
                 action, action_info = agent.act(observation)
                 next_observation, reward, terminated, truncated, info = env.step(action)
+                add_track_speed_sample(
+                    track_speed_sums,
+                    track_speed_counts,
+                    info,
+                    config.GATE_CENTERS,
+                )
+                segment_succeeded = int(info["step_valid_crossings"]) > 0
+                if segment_succeeded:
+                    spawn_sampler.record(attempted_segment, success=True)
+                elif terminated or truncated:
+                    spawn_sampler.record(attempted_segment, success=False)
                 agent.store(
                     observation,
                     action_info,
@@ -367,6 +526,9 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                 invalid_crossings=float(info["invalid_crossings"]),
                 laps=float(info["laps"]),
                 teacher_coefficient=teacher_coefficient,
+                spawn_target_gate=float(spawn_target_gate),
+                spawn_target_probability=spawn_probability,
+                **track_speed_episode_metrics(track_speed_sums, track_speed_counts),
             )
             next_episode = episode + 1
             evaluation: dict[str, float] | None = None
@@ -392,14 +554,19 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
                     actor_rollback = True
                 evaluation["eval_actor_rollback"] = float(actor_rollback)
                 collector.add(**evaluation)
+            invalid_details = format_invalid_crossing_details(
+                info["invalid_crossing_details"]
+            )
             print(
                 f"episode={next_episode:04d}/{episodes} reward={episode_reward:9.2f} "
                 f"steps={episode_length:4d} difficulty={difficulty:.2f} "
                 f"gates={info['valid_crossings']} laps={info['laps']} "
                 f"start={format_gate_label(int(info['start_gate']))} "
+                f"spawn_target={format_gate_label(spawn_target_gate)} "
+                f"spawn_p={spawn_probability:.2f} "
                 f"target={format_gate_label(int(info['target_gate']))} "
                 f"invalid={info['invalid_crossings']} "
-                f"invalid_details={format_invalid_crossing_details(info['invalid_crossing_details'])} "
+                f"invalid_details={invalid_details} "
                 f"stalled={float(info['steps_without_progress']) / config.CONTROL_HZ:.1f}s "
                 f"reason={info['done_reason']}"
             )
@@ -442,5 +609,34 @@ def train(episodes: int = config.TRAIN_EPISODES) -> None:
         eval_env.close()
 
 
+def run_training_with_optional_profile() -> None:
+    if not config.PROFILE:
+        train()
+        return
+
+    profiler = cProfile.Profile()
+    try:
+        profiler.enable()
+        train()
+    finally:
+        profiler.disable()
+        config.VISUALIZATION_DIR.mkdir(parents=True, exist_ok=True)
+        profile_path = config.VISUALIZATION_DIR / "snakeviz_training_profile.prof"
+        summary_path = config.VISUALIZATION_DIR / "snakeviz_training_profile.txt"
+        profiler.dump_stats(profile_path)
+        stream = io.StringIO()
+        (
+            pstats.Stats(profiler, stream=stream)
+            .strip_dirs()
+            .sort_stats("cumtime")
+            .print_stats(80)
+        )
+        summary_path.write_text(stream.getvalue(), encoding="utf-8")
+        print(
+            f"profile_saved={profile_path} profile_summary={summary_path} "
+            f"open_with='snakeviz {profile_path}'"
+        )
+
+
 if __name__ == "__main__":
-    train()
+    run_training_with_optional_profile()

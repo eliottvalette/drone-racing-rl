@@ -73,12 +73,26 @@ def test_reverse_wrong_order_and_insufficient_clearance_are_invalid() -> None:
     assert course.invalid_crossings == 3
 
 
-def test_crossing_far_from_ring_is_not_an_event() -> None:
+def test_crossing_target_plane_far_from_ring_is_clearance_failure() -> None:
     course = square_course()
     gate = course.target_gate
     previous = gate.center - gate.normal * 0.1 + np.array([0.0, 5.0, 0.0])
     current = gate.center + gate.normal * 0.1 + np.array([0.0, 5.0, 0.0])
     event = course.observe_motion(previous, current, compact_drone_points(current), 0.1)
+
+    assert event.kind is CrossingKind.INVALID
+    assert event.reason is CrossingReason.CLEARANCE
+    assert event.gate_index == course.target_index
+    assert course.invalid_crossings == 1
+
+
+def test_crossing_non_target_plane_far_from_ring_is_not_an_event() -> None:
+    course = square_course()
+    gate = course.gates[1]
+    previous = gate.center - gate.normal * 0.1 + np.array([0.0, 5.0, 0.0])
+    current = gate.center + gate.normal * 0.1 + np.array([0.0, 5.0, 0.0])
+    event = course.observe_motion(previous, current, compact_drone_points(current), 0.1)
+
     assert event.kind is CrossingKind.NONE
     assert course.invalid_crossings == 0
 

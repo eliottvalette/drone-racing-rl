@@ -14,7 +14,7 @@ from torch import Tensor
 import config
 from model import DroneActor, DroneCritic
 
-CHECKPOINT_FORMAT_VERSION = 10
+CHECKPOINT_FORMAT_VERSION = 12
 CHECKPOINT_CONFIG_KEYS = (
     "COURSE_ID",
     "GAMMA",

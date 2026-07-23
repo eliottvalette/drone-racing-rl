@@ -246,11 +246,14 @@ class DroneEnv:
         if target_gate_index is None and randomize:
             target_index = int(self.rng.integers(len(self.course.gates)))
         self.course.reset(target_index)
-        self.start_gate_index = target_index
+        self.start_gate_index = (target_index - 1) % len(self.course.gates)
         self.invalid_crossing_details = {}
-        gate = self.course.target_gate
-        self.spawn_position = gate.center - gate.normal * config.GATE_SPAWN_DISTANCE
-        heading = float(np.arctan2(gate.normal[0], gate.normal[2]))
+        start_gate = self.course.gates[self.start_gate_index]
+        self.spawn_position = (
+            start_gate.center + start_gate.normal * config.GATE_SPAWN_DISTANCE
+        )
+        target_direction = self.course.target_gate.center - self.spawn_position
+        heading = float(np.arctan2(target_direction[0], target_direction[2]))
         if randomize and difficulty > 0.0:
             position = (
                 self.spawn_position

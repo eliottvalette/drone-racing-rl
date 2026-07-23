@@ -126,6 +126,13 @@ class Course:
             if not (forward or reverse):
                 continue
             if gate.radial_distance(current) > gate.radius + self.miss_margin:
+                if forward and gate_index == self.target_index:
+                    self.invalid_crossings += 1
+                    return CrossingEvent(
+                        kind=CrossingKind.INVALID,
+                        gate_index=gate_index,
+                        reason=CrossingReason.CLEARANCE,
+                    )
                 continue
             if reverse:
                 self.invalid_crossings += 1

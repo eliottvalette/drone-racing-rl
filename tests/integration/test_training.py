@@ -5,9 +5,11 @@ import pytest
 import torch
 
 import config
-from agent import PPOAgent, choose_device
+from agent import CHECKPOINT_FORMAT_VERSION, PPOAgent, choose_device
 from env import DroneEnv
 from train import (
+    AdaptiveSegmentSampler,
+    add_track_speed_sample,
     collect_student_teacher_dataset,
     collect_teacher_dataset,
     curriculum_difficulty,
@@ -20,17 +22,88 @@ from train import (
     rollout_is_ready,
     should_render_episode,
     teacher_regularization_coefficient,
+    track_quarter_index,
+    track_speed_episode_metrics,
     train,
 )
+from visualization import track_speed_metric_name
+
+
+def test_adaptive_spawn_sampler_starts_uniform_then_prioritizes_failures() -> None:
+    sampler = AdaptiveSegmentSampler(segment_count=8)
+    np.testing.assert_allclose(sampler.probabilities(), np.full(8, 1.0 / 8.0))
+
+    for segment_index in range(8):
+        for _ in range(config.SPAWN_WARMUP_ATTEMPTS):
+            sampler.record(segment_index, success=segment_index != 4)
+
+    probabilities = sampler.probabilities()
+    assert probabilities[4] > probabilities[0]
+    assert probabilities[4] <= config.SPAWN_MAX_PROBABILITY
+    assert np.all(probabilities > 0.0)
+    assert probabilities.sum() == pytest.approx(1.0)
+
+
+def test_adaptive_spawn_sampler_warmup_targets_under_sampled_segments() -> None:
+    sampler = AdaptiveSegmentSampler(segment_count=8)
+    for _ in range(config.SPAWN_WARMUP_ATTEMPTS):
+        sampler.record(0, success=True)
+
+    probabilities = sampler.probabilities()
+    assert probabilities[0] == 0.0
+    np.testing.assert_allclose(probabilities[1:], np.full(7, 1.0 / 7.0))
+
+
+def test_adaptive_spawn_sampler_updates_success_with_ema() -> None:
+    sampler = AdaptiveSegmentSampler(segment_count=8)
+    initial = sampler.success_rates.copy()
+
+    sampler.record(0, success=False)
+
+    expected = initial[0] * (1.0 - config.SPAWN_SUCCESS_EMA_ALPHA)
+    assert sampler.success_rates[0] == pytest.approx(expected)
+    assert sampler.attempts.tolist() == [1, 0, 0, 0, 0, 0, 0, 0]
 
 
 def test_training_log_gate_diagnostics_are_human_readable() -> None:
-    assert format_gate_label(3) == "G4(10,3.8,6)"
+    assert format_gate_label(3) == "G4(10,4.8,6)"
     assert format_invalid_crossing_details({}) == "none"
     assert (
         format_invalid_crossing_details({"reverse@G4": 1, "clearance@G4": 2})
         == "clearance@G4:2,reverse@G4:1"
     )
+
+
+def test_track_speed_metrics_bin_samples_by_segment_quarter() -> None:
+    centers = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 0.0, 4.0],
+        ],
+        dtype=np.float64,
+    )
+    assert track_quarter_index(np.array([1.0, 0.0, 0.0]), 1, centers) == 1
+    assert track_quarter_index(np.array([4.0, 0.0, 3.9]), 2, centers) == 3
+
+    speed_sums = np.zeros((3, 4), dtype=np.float64)
+    speed_counts = np.zeros((3, 4), dtype=np.int64)
+    add_track_speed_sample(
+        speed_sums,
+        speed_counts,
+        {"target_gate": 1, "position": np.array([1.0, 0.0, 0.0]), "linear_speed": 6.0},
+        centers,
+    )
+    add_track_speed_sample(
+        speed_sums,
+        speed_counts,
+        {"target_gate": 1, "position": np.array([1.2, 0.0, 0.0]), "linear_speed": 8.0},
+        centers,
+    )
+
+    assert track_speed_episode_metrics(speed_sums, speed_counts) == {
+        track_speed_metric_name(1, 1): 7.0
+    }
 
 
 def test_ppo_update_is_finite_and_checkpoint_round_trips(tmp_path: Path) -> None:
@@ -266,8 +339,11 @@ def test_training_entrypoint_runs_a_tiny_episode(
     restored = PPOAgent(config.OBSERVATION_SIZE, 4, restored_env.hover_command, "cpu")
     restored.load(tmp_path / "tiny.pt")
     checkpoint = torch.load(tmp_path / "tiny.pt", map_location="cpu", weights_only=False)
-    assert checkpoint["format_version"] == 10
-    assert checkpoint["training_config"]["COURSE_ID"] == "s_loop_8_x2_v1"
+    assert checkpoint["format_version"] == CHECKPOINT_FORMAT_VERSION
+    assert (
+        checkpoint["training_config"]["COURSE_ID"]
+        == "s_loop_8_x2_large_gates_v1"
+    )
     forbidden_state = {
         "actor_optimizer",
         "critic_optimizer",

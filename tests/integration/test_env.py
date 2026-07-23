@@ -45,20 +45,22 @@ def _segments_cross_strictly(
 def test_configured_course_is_non_crossing_vertical_s_loop() -> None:
     expected_centers = np.array(
         [
-            [-12.0, 2.0, 0.0],
-            [-8.0, 3.2, 8.0],
-            [2.0, 4.6, 10.0],
-            [10.0, 3.8, 6.0],
-            [4.0, 2.2, 0.0],
-            [10.0, 3.0, -6.0],
-            [0.0, 4.8, -10.0],
-            [-10.0, 3.1, -6.0],
+            [-12.0, 3.0, 0.0],
+            [-8.0, 4.2, 8.0],
+            [2.0, 5.6, 10.0],
+            [10.0, 4.8, 6.0],
+            [4.0, 3.2, 0.0],
+            [10.0, 4.0, -6.0],
+            [0.0, 5.8, -10.0],
+            [-10.0, 4.1, -6.0],
         ],
         dtype=np.float64,
     )
     np.testing.assert_array_equal(config.GATE_CENTERS, expected_centers)
-    assert config.COURSE_ID == "s_loop_8_x2_v1"
+    assert config.COURSE_ID == "s_loop_8_x2_large_gates_v1"
     assert config.COURSE_HORIZONTAL_SCALE == 2.0
+    assert config.COURSE_VERTICAL_OFFSET == 1.0
+    assert config.GATE_RADIUS == 2.5
     assert config.OBSERVATION_POSITION_SCALE == 20.0
     assert config.MAX_HORIZONTAL_DISTANCE >= 30.0
     assert config.GATE_NORMALS.shape == (8, 3)
@@ -266,7 +268,7 @@ def test_reverse_gate_crossing_terminates_episode_with_penalty() -> None:
     assert info["invalid_crossings"] == 1
     assert info["invalid_crossing_details"] == {"reverse@G1": 1}
     assert info["last_crossing_reason"] == "reverse"
-    assert info["start_gate"] == 0
+    assert info["start_gate"] == len(config.GATE_CENTERS) - 1
     assert info["target_gate"] == 0
     assert reward <= config.TERMINAL_PENALTY
     env.close()
@@ -277,7 +279,9 @@ def test_clearance_failure_terminates_immediately() -> None:
     env.reset(seed=43)
     gate = env.course.target_gate
     env.drone.body.position[:] = (
-        gate.center - gate.normal * 0.02 + np.array([0.0, 1.25, 0.0])
+        gate.center
+        - gate.normal * 0.02
+        + np.array([0.0, config.GATE_RADIUS, 0.0])
     )
     env.drone.body.linear_velocity[:] = gate.normal * 2.0
 
@@ -330,6 +334,10 @@ def test_stagnation_timeout_terminates_episode_without_distance_progress(
     monkeypatch.setattr(config, "STAGNATION_TIMEOUT_STEPS", 2)
     env = DroneEnv(rendering=False, headless=True)
     env.reset(seed=43)
+    gate = env.course.target_gate
+    env.drone.body.position[:] = gate.center - gate.normal * 2.0
+    env.drone.body.linear_velocity.fill(0.0)
+    env.best_target_distance = 2.0
     action = np.full(4, env.hover_command)
 
     _, _, first_terminated, _, _ = env.step(action)
@@ -416,12 +424,27 @@ def test_reset_can_force_each_configured_target_gate() -> None:
     for gate_index in range(len(config.GATE_CENTERS)):
         env.reset(
             seed=7,
-            randomize=True,
-            difficulty=1.0,
+            randomize=False,
+            difficulty=0.0,
             target_gate_index=gate_index,
         )
+        start_gate_index = (gate_index - 1) % len(config.GATE_CENTERS)
+        start_gate = env.course.gates[start_gate_index]
+        expected_spawn = (
+            start_gate.center + start_gate.normal * config.GATE_SPAWN_DISTANCE
+        )
         assert env.course.target_index == gate_index
-        assert env.start_gate_index == gate_index
+        assert env.start_gate_index == start_gate_index
+        np.testing.assert_allclose(env.drone.body.position, expected_spawn)
+
+        target_direction = env.course.target_gate.center - expected_spawn
+        target_direction[1] = 0.0
+        target_direction /= np.linalg.norm(target_direction)
+        np.testing.assert_allclose(
+            env.drone.body.rotation_matrix[:, 2],
+            target_direction,
+            atol=1e-7,
+        )
     with pytest.raises(ValueError, match="target_gate_index"):
         env.reset(target_gate_index=len(config.GATE_CENTERS))
     env.close()
@@ -448,6 +471,7 @@ def test_segment_time_penalty_grows_quadratically_and_is_bounded() -> None:
     base = config.BASE_TIME_PENALTY
     maximum = base + config.LATE_TIME_PENALTY
 
+    assert config.LATE_TIME_PENALTY == pytest.approx(0.080)
     assert segment_time_penalty(0.0) == pytest.approx(base)
     assert segment_time_penalty(target / 2.0) == pytest.approx(
         base + config.LATE_TIME_PENALTY * 0.25
