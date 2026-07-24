@@ -59,11 +59,11 @@ def run_scenario(
 
 def scenarios() -> dict[str, Callable[[DroneEnv, int], np.ndarray]]:
     return {
-        "free_fall": lambda env, step: np.zeros(4),
-        "hover": lambda env, step: np.full(4, env.hover_command),
-        "pitch": lambda env, step: np.array([0.65, 0.65, 0.35, 0.35]),
-        "roll": lambda env, step: np.array([0.35, 0.65, 0.65, 0.35]),
-        "yaw": lambda env, step: np.array([0.65, 0.35, 0.65, 0.35]),
+        "free_fall": lambda env, step: np.zeros(config.ACTION_SIZE),
+        "hover": lambda env, step: env.drone.neutral_commands,
+        "pitch": lambda env, step: np.array([0.65, 0.65, 0.35, 0.35, 0.5, 0.5]),
+        "roll": lambda env, step: np.array([0.35, 0.65, 0.65, 0.35, 0.5, 0.5]),
+        "yaw": lambda env, step: np.array([0.5, 0.5, 0.5, 0.5, 0.75, 0.75]),
     }
 
 

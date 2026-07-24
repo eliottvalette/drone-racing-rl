@@ -43,7 +43,7 @@ def toggle_control_mode(mode: ControlMode) -> ControlMode:
 
 
 def gate_passage_reward(segment_time: float, centering_fraction: float) -> float:
-    """Reward a gate from centering quality plus a bounded segment-speed bonus."""
+    """Reward a valid gate crossing from centering quality only."""
     if not np.isfinite(segment_time) or segment_time < 0.0:
         raise ValueError("segment_time must be finite and non-negative")
     if not np.isfinite(centering_fraction) or not 0.0 <= centering_fraction <= 1.0:
@@ -51,8 +51,118 @@ def gate_passage_reward(segment_time: float, centering_fraction: float) -> float
     centering_reward = config.MIN_CENTERED_GATE_REWARD + centering_fraction * (
         config.MAX_CENTERED_GATE_REWARD - config.MIN_CENTERED_GATE_REWARD
     )
-    time_fraction = min(segment_time / config.GATE_SPEED_BONUS_WINDOW_SECONDS, 1.0)
-    return float(centering_reward + config.FAST_GATE_BONUS * (1.0 - time_fraction))
+    return float(centering_reward)
+
+
+def gate_radial_offset_penalty(
+    gate: Gate,
+    body_position: NDArray[np.floating],
+) -> float:
+    """Penalize living near the radial edge of the target gate."""
+    body_center = np.asarray(body_position, dtype=np.float64)
+    if body_center.shape != (3,) or not np.all(np.isfinite(body_center)):
+        raise ValueError("Body position must be a finite 3D vector")
+    offset = body_center - gate.center
+    signed_distance = float(offset @ gate.normal)
+    in_plane = offset - signed_distance * gate.normal
+    radial_ratio = float(np.sqrt(in_plane @ in_plane) / gate.radius)
+    bounded_ratio = min(radial_ratio, 1.0)
+    excess = max(0.0, bounded_ratio - config.GATE_RADIAL_COMFORT_RATIO)
+    return float(config.GATE_RADIAL_OFFSET_PENALTY * excess * excess)
+
+
+def gate_clearance_penalty(
+    gate: Gate,
+    body_position: NDArray[np.floating],
+    clearance_points: NDArray[np.floating],
+) -> float:
+    """Penalize low target-gate clearance before the terminal crossing failure."""
+    body_center = np.asarray(body_position, dtype=np.float64)
+    geometry = np.asarray(clearance_points, dtype=np.float64)
+    if (
+        body_center.shape != (3,)
+        or geometry.ndim != 2
+        or geometry.shape[1] != 3
+        or not np.all(np.isfinite(body_center))
+        or not np.all(np.isfinite(geometry))
+    ):
+        raise ValueError("Clearance penalty inputs must be finite 3D values")
+    if config.GATE_CLEARANCE_APPROACH_DISTANCE <= 0.0:
+        raise ValueError("GATE_CLEARANCE_APPROACH_DISTANCE must be positive")
+    if config.GATE_CLEARANCE_MARGIN_TARGET_RATIO < 0.0:
+        raise ValueError("GATE_CLEARANCE_MARGIN_TARGET_RATIO must be non-negative")
+
+    offset = body_center - gate.center
+    signed_distance = float(offset @ gate.normal)
+    approach_weight = float(
+        np.clip(
+            1.0 + signed_distance / config.GATE_CLEARANCE_APPROACH_DISTANCE,
+            0.0,
+            1.0,
+        )
+    )
+    if approach_weight <= 0.0:
+        return 0.0
+
+    in_plane = offset - signed_distance * gate.normal
+    radial_ratio = float(np.sqrt(in_plane @ in_plane) / gate.radius)
+    radial_excess = max(0.0, radial_ratio - config.GATE_RADIAL_COMFORT_RATIO)
+    clearance_ratio = gate.clearance_margin_trusted(geometry) / gate.radius
+    clearance_shortfall = max(
+        0.0,
+        config.GATE_CLEARANCE_MARGIN_TARGET_RATIO - clearance_ratio,
+    )
+    return float(
+        approach_weight
+        * (
+            config.GATE_CLEARANCE_RADIAL_PENALTY * radial_excess * radial_excess
+            + config.GATE_CLEARANCE_MARGIN_PENALTY
+            * clearance_shortfall
+            * clearance_shortfall
+        )
+    )
+
+
+def gate_frame_axes(gate: Gate) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return stable right/up axes spanning the gate plane."""
+    gravity_norm = float(np.linalg.norm(config.GRAVITY))
+    if gravity_norm <= 1e-12:
+        raise RuntimeError("Gate frame requires non-zero gravity")
+    world_up = -config.GRAVITY / gravity_norm
+    right = np.cross(world_up, gate.normal)
+    right_norm = float(np.linalg.norm(right))
+    if right_norm <= 1e-12:
+        raise RuntimeError("Gate normal cannot be parallel to world up")
+    right /= right_norm
+    up = np.cross(gate.normal, right)
+    up_norm = float(np.linalg.norm(up))
+    if up_norm <= 1e-12:
+        raise RuntimeError("Gate frame up axis is degenerate")
+    return right, up / up_norm
+
+
+def signed_horizontal_turn_fraction(
+    incoming: NDArray[np.floating],
+    outgoing: NDArray[np.floating],
+) -> float:
+    """Return the signed horizontal turn angle normalized to [-1, 1]."""
+    entry = np.asarray(incoming, dtype=np.float64).copy()
+    exit_direction = np.asarray(outgoing, dtype=np.float64).copy()
+    if entry.shape != (3,) or exit_direction.shape != (3,):
+        raise ValueError("Turn vectors must be 3D")
+    if not np.all(np.isfinite(entry)) or not np.all(np.isfinite(exit_direction)):
+        raise ValueError("Turn vectors must be finite")
+    entry[1] = 0.0
+    exit_direction[1] = 0.0
+    entry_norm = float(np.linalg.norm(entry))
+    exit_norm = float(np.linalg.norm(exit_direction))
+    if entry_norm <= 1e-12 or exit_norm <= 1e-12:
+        return 0.0
+    entry /= entry_norm
+    exit_direction /= exit_norm
+    signed_cross_y = float(entry[2] * exit_direction[0] - entry[0] * exit_direction[2])
+    dot = float(np.clip(entry @ exit_direction, -1.0, 1.0))
+    return float(np.arctan2(signed_cross_y, dot) / np.pi)
 
 
 def segment_time_penalty(segment_time: float) -> float:
@@ -181,7 +291,7 @@ class DroneEnv:
         self.steps_without_progress = 0
         self.drone: Drone
         self.world: PhysicsWorld
-        self._clearance_geometry = np.empty((12, 3), dtype=np.float64)
+        self._clearance_geometry = np.empty((14, 3), dtype=np.float64)
         self._build_world()
         self.best_target_distance = float(
             np.linalg.norm(self.course.target_gate.center - self.drone.body.position)
@@ -207,11 +317,14 @@ class DroneEnv:
             arm_offset=config.ARM_OFFSET,
             rotor_height=config.ROTOR_HEIGHT,
             max_thrust=config.MAX_THRUST,
+            side_thruster_offset=config.SIDE_THRUSTER_OFFSET,
+            max_side_thrust=config.MAX_SIDE_THRUST,
             motor_time_constant=config.MOTOR_TIME_CONSTANT,
             yaw_torque_coefficient=config.YAW_TORQUE_COEFFICIENT,
         )
-        self.drone.motor_commands.fill(self.drone.hover_command)
-        self.drone.motor_thrusts.fill(self.drone.hover_command * self.drone.max_thrust)
+        self.drone.motor_commands[:] = self.drone.neutral_commands
+        self.drone.motor_thrusts[:4].fill(self.drone.hover_command * self.drone.max_thrust)
+        self.drone.motor_thrusts[4:].fill(0.0)
         contact_solver = GroundContactSolver(
             friction=config.GROUND_FRICTION,
             restitution=config.GROUND_RESTITUTION,
@@ -254,20 +367,11 @@ class DroneEnv:
         self.start_gate_index = (target_index - 1) % len(self.course.gates)
         self.invalid_crossing_details = {}
         start_gate = self.course.gates[self.start_gate_index]
-        self.spawn_position = (
-            start_gate.center + start_gate.normal * config.GATE_SPAWN_DISTANCE
-        )
+        self.spawn_position = start_gate.center.copy()
         target_direction = self.course.target_gate.center - self.spawn_position
         heading = float(np.arctan2(target_direction[0], target_direction[2]))
         if randomize and difficulty > 0.0:
-            position = (
-                self.spawn_position
-                + self.rng.uniform(
-                    -config.RESET_POSITION_JITTER,
-                    config.RESET_POSITION_JITTER,
-                )
-                * difficulty
-            )
+            position = self.spawn_position.copy()
             tilt_x, tilt_z = self.rng.uniform(
                 -config.RESET_TILT_JITTER, config.RESET_TILT_JITTER, 2
             )
@@ -287,7 +391,7 @@ class DroneEnv:
             self._build_world(self.spawn_position, orientation)
         self.step_count = 0
         self.inverted_steps = 0
-        self.previous_action.fill(self.hover_command)
+        self.previous_action[:] = self.drone.neutral_commands
         self.last_reward = 0.0
         self.last_done_reason = "running"
         self.last_crossing = CrossingEvent()
@@ -375,6 +479,12 @@ class DroneEnv:
                     self.step_gate_centering_fraction,
                 )
             elif event.kind in (CrossingKind.INVALID, CrossingKind.REVERSE):
+                if (
+                    self.course.valid_crossings == 0
+                    and event.gate_index == self.start_gate_index
+                ):
+                    self.course.invalid_crossings -= 1
+                    continue
                 self.step_invalid_crossings += 1
                 self.last_crossing = event
                 if event.gate_index is not None:
@@ -463,9 +573,16 @@ class DroneEnv:
         body = self.drone.body
         reward = self.step_gate_passage_reward
         reward += self.step_alignment_reward
+        reward += config.SEGMENT_PROGRESS_REWARD_WEIGHT * self.step_progress
         reward += config.LAP_REWARD * self.step_completed_laps
         reward -= config.INVALID_CROSSING_PENALTY * self.step_invalid_crossings
         reward -= segment_time_penalty(self.segment_elapsed_seconds)
+        reward -= gate_radial_offset_penalty(self.course.target_gate, body.position)
+        reward -= gate_clearance_penalty(
+            self.course.target_gate,
+            body.position,
+            self._clearance_points(),
+        )
         reward -= config.UPRIGHT_REWARD_WEIGHT * (1.0 - upright)
         reward -= config.ANGULAR_SPEED_PENALTY * min(
             float(body.angular_velocity @ body.angular_velocity), 25.0
@@ -480,8 +597,11 @@ class DroneEnv:
         body = self.drone.body
         rotation = body.rotation_matrix
         body.write_world_vertices_trusted(self._clearance_geometry[:8])
-        self._clearance_geometry[8:] = (
+        self._clearance_geometry[8:12] = (
             self.drone.rotor_positions_body @ rotation.T + body.position
+        )
+        self._clearance_geometry[12:] = (
+            self.drone.side_thruster_positions_body @ rotation.T + body.position
         )
         return self._clearance_geometry
 
@@ -495,11 +615,31 @@ class DroneEnv:
         target = self.course.target_gate
         following = self.course.next_gate
         future = self.course.next_next_gate
-        target_clearance_margin = target.clearance_margin_trusted(self._clearance_points())
+        clearance_points = self._clearance_points()
+        target_clearance_margin = target.clearance_margin_trusted(clearance_points)
         target_offset = body.position - target.center
         target_signed_distance = float(target_offset @ target.normal)
         target_in_plane = target_offset - target_signed_distance * target.normal
         target_radial_distance = float(np.sqrt(target_in_plane @ target_in_plane))
+        gate_right, gate_up = gate_frame_axes(target)
+        exit_vector = following.center - target.center
+        exit_unit = exit_vector / float(np.linalg.norm(exit_vector))
+        incoming_vector = target.center - self.course.gates[
+            (self.course.target_index - 1) % len(self.course.gates)
+        ].center
+        projected_clearance_offsets = clearance_points - target.center
+        projected_clearance_offsets -= np.outer(
+            projected_clearance_offsets @ target.normal,
+            target.normal,
+        )
+        clearance_distances = np.einsum(
+            "ij,ij->i",
+            projected_clearance_offsets,
+            projected_clearance_offsets,
+        )
+        worst_clearance_offset = projected_clearance_offsets[
+            int(np.argmax(clearance_distances))
+        ]
         gravity_norm = float(np.linalg.norm(config.GRAVITY))
         if gravity_norm <= 1e-12:
             raise RuntimeError("Observation requires non-zero gravity")
@@ -518,7 +658,7 @@ class DroneEnv:
                 rotation.T @ body.linear_velocity / config.OBSERVATION_LINEAR_SPEED_SCALE,
                 rotation.T @ world_up,
                 rotation.T @ body.angular_velocity / config.OBSERVATION_ANGULAR_SPEED_SCALE,
-                self.drone.motor_thrusts / self.drone.max_thrust,
+                self.drone.motor_thrusts[:4] / self.drone.max_thrust,
                 np.array(
                     [
                         target_signed_distance / config.OBSERVATION_POSITION_SCALE,
@@ -532,6 +672,25 @@ class DroneEnv:
                     ],
                     dtype=np.float64,
                 ),
+                np.array(
+                    [
+                        (target_offset @ gate_right) / target.radius,
+                        (target_offset @ gate_up) / target.radius,
+                        (body.linear_velocity @ gate_right)
+                        / config.OBSERVATION_LINEAR_SPEED_SCALE,
+                        (body.linear_velocity @ gate_up)
+                        / config.OBSERVATION_LINEAR_SPEED_SCALE,
+                        (body.linear_velocity @ target.normal)
+                        / config.OBSERVATION_LINEAR_SPEED_SCALE,
+                        exit_unit @ gate_right,
+                        exit_unit @ gate_up,
+                        signed_horizontal_turn_fraction(incoming_vector, exit_vector),
+                        (worst_clearance_offset @ gate_right) / target.radius,
+                        (worst_clearance_offset @ gate_up) / target.radius,
+                    ],
+                    dtype=np.float64,
+                ),
+                self.drone.motor_thrusts[4:] / self.drone.max_side_thrust,
             ]
         ).astype(np.float32)
         if observation.shape != (config.OBSERVATION_SIZE,):
@@ -596,11 +755,11 @@ class DroneEnv:
             self.close()
             self.headless = False
             self.renderer = DroneRenderer(config.WINDOW_WIDTH, config.WINDOW_HEIGHT, headless=False)
-        commands = np.full(4, self.hover_command, dtype=np.float64)
-        self.reset(seed=config.SEED)
+        commands = self.drone.neutral_commands.copy()
+        self.reset(seed=config.SEED, randomize=True)
         running = True
-        increase_keys = (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4)
-        decrease_keys = (pygame.K_5, pygame.K_6, pygame.K_7, pygame.K_8)
+        increase_keys = (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_9, pygame.K_0)
+        decrease_keys = (pygame.K_5, pygame.K_6, pygame.K_7, pygame.K_8, pygame.K_o, pygame.K_p)
         try:
             while running:
                 for event in pygame.event.get():
@@ -609,8 +768,8 @@ class DroneEnv:
                     ):
                         running = False
                     if event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
-                        self.reset(seed=config.SEED)
-                        commands.fill(self.hover_command)
+                        self.reset(randomize=True)
+                        commands = self.drone.neutral_commands.copy()
                 keys = pygame.key.get_pressed()
                 commands = self._update_manual_commands(
                     keys,
@@ -623,8 +782,8 @@ class DroneEnv:
                 self.render(ControlMode.MANUAL)
                 self.renderer.clock.tick(config.RENDER_FPS)
                 if terminated or truncated:
-                    self.reset(seed=config.SEED)
-                    commands.fill(self.hover_command)
+                    self.reset(randomize=True)
+                    commands = self.drone.neutral_commands.copy()
         finally:
             self.close()
 
@@ -634,13 +793,13 @@ class DroneEnv:
             self.close()
             self.headless = False
             self.renderer = DroneRenderer(config.WINDOW_WIDTH, config.WINDOW_HEIGHT, headless=False)
-        observation = self.reset(seed=config.SEED)
+        observation = self.reset(seed=config.SEED, randomize=True)
         control_mode = ControlMode.POLICY
         commands = self.drone.motor_commands.copy()
         running = True
         episode_steps = 0
-        increase_keys = (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4)
-        decrease_keys = (pygame.K_5, pygame.K_6, pygame.K_7, pygame.K_8)
+        increase_keys = (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_9, pygame.K_0)
+        decrease_keys = (pygame.K_5, pygame.K_6, pygame.K_7, pygame.K_8, pygame.K_o, pygame.K_p)
         try:
             while running:
                 for event in pygame.event.get():
@@ -649,8 +808,8 @@ class DroneEnv:
                     ):
                         running = False
                     elif event.type == pygame.KEYDOWN and event.key == pygame.K_SPACE:
-                        observation = self.reset(seed=config.SEED)
-                        commands.fill(self.hover_command)
+                        observation = self.reset(randomize=True)
+                        commands = self.drone.neutral_commands.copy()
                         episode_steps = 0
                     elif event.type == pygame.KEYDOWN and event.key == pygame.K_TAB:
                         control_mode = toggle_control_mode(control_mode)
@@ -682,8 +841,8 @@ class DroneEnv:
                     print(
                         f"episode finished: steps={episode_steps} " f"reason={info['done_reason']}"
                     )
-                    observation = self.reset(seed=config.SEED)
-                    commands.fill(self.hover_command)
+                    observation = self.reset(randomize=True)
+                    commands = self.drone.neutral_commands.copy()
                     episode_steps = 0
                 else:
                     observation = next_observation
@@ -705,8 +864,8 @@ class DroneEnv:
             if keys[key]:
                 updated[index] -= config.MANUAL_MOTOR_RATE * config.CONTROL_DT
         if keys[pygame.K_h]:
-            updated.fill(self.hover_command)
-        if keys[pygame.K_0]:
+            updated = self.drone.neutral_commands.copy()
+        if keys[pygame.K_c]:
             updated.fill(0.0)
         return np.clip(updated, 0.0, 1.0)
 

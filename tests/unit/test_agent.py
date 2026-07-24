@@ -25,7 +25,7 @@ def test_discount_horizon_preserves_delayed_gate_credit() -> None:
 
 
 def test_default_finetuning_uses_conservative_actor_learning_rate() -> None:
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
 
     assert agent.actor_optimizer.param_groups[0]["lr"] == config.ACTOR_LEARNING_RATE
     assert agent.critic_optimizer.param_groups[0]["lr"] == config.CRITIC_LEARNING_RATE
@@ -35,18 +35,18 @@ def test_default_finetuning_uses_conservative_actor_learning_rate() -> None:
 def test_policy_player_loads_versioned_checkpoint(tmp_path: Path) -> None:
     hover_command = 0.4905
     checkpoint = tmp_path / "best.pt"
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, hover_command, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, hover_command, "cpu")
     agent.save(checkpoint)
 
     player = DronePolicyPlayer.from_checkpoint(
         checkpoint,
         observation_size=config.OBSERVATION_SIZE,
-        action_size=4,
+        action_size=config.ACTION_SIZE,
         hover_command=hover_command,
     )
 
     action = player.act(np.zeros(config.OBSERVATION_SIZE, dtype=np.float32))
-    np.testing.assert_allclose(action, np.full(4, hover_command), atol=1e-6)
+    np.testing.assert_allclose(action, np.concatenate((np.full(4, hover_command), np.full(2, 0.5))), atol=1e-6)
     assert action.dtype == np.float32
     with pytest.raises(ValueError):
         player.act(np.zeros(18, dtype=np.float32))
@@ -63,12 +63,14 @@ def test_supervised_pretraining_reduces_teacher_action_error() -> None:
                 observations[:, 6] * 0.1,
                 observations[:, 8] * -0.1,
                 observations[:, 12] * -0.1,
+                observations[:, 35] * -0.05,
+                observations[:, 42] * 0.05,
             )
         ),
         0.1,
         0.9,
     ).astype(np.float32)
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
     before = agent.pretraining_error(observations, targets)
     metrics = agent.pretrain(observations, targets, epochs=40, learning_rate=3e-3)
     after = agent.pretraining_error(observations, targets)
@@ -82,15 +84,15 @@ def test_ppo_teacher_regularization_uses_rollout_states_after_pretraining(
     monkeypatch.setattr(config, "PPO_EPOCHS", 1)
     monkeypatch.setattr(config, "PPO_MINIBATCH_SIZE", 8)
     monkeypatch.setattr(config, "ACTOR_LEARNING_RATE", 1e-2)
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu", learning_rate=1e-2)
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu", learning_rate=1e-2)
     observations = np.zeros((8, config.OBSERVATION_SIZE), dtype=np.float32)
-    zero_targets = np.full((8, 4), 0.5, dtype=np.float32)
+    zero_targets = np.full((8, config.ACTION_SIZE), 0.5, dtype=np.float32)
     agent.pretrain(observations, zero_targets, epochs=1, learning_rate=1e-6)
     action_before_update = agent.actor.deterministic(
         torch.zeros((1, config.OBSERVATION_SIZE))
     ).detach()
 
-    online_teacher_target = np.full(4, 0.8, dtype=np.float32)
+    online_teacher_target = np.full(config.ACTION_SIZE, 0.8, dtype=np.float32)
     for observation in observations:
         _, action_info = agent.act(observation, deterministic=True)
         agent.store(
@@ -112,7 +114,7 @@ def test_critic_warmup_updates_value_without_moving_pretrained_actor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(config, "PPO_EPOCHS", 1)
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
     observation = np.zeros(config.OBSERVATION_SIZE, dtype=np.float32)
     actor_before = {
         name: value.detach().clone() for name, value in agent.actor.state_dict().items()
@@ -128,7 +130,7 @@ def test_critic_warmup_updates_value_without_moving_pretrained_actor(
             reward=1.0,
             terminated=False,
             truncated=False,
-            reference_action=np.zeros(4, dtype=np.float32),
+            reference_action=np.zeros(config.ACTION_SIZE, dtype=np.float32),
         )
 
     metrics = agent.update(last_value=0.0, teacher_coefficient=10.0, train_actor=False)

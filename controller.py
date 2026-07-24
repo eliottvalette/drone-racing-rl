@@ -54,7 +54,25 @@ def teacher_lookahead_target(
         1.0 - radial_ratio / config.TEACHER_ANTICIPATION_MAX_RADIAL_RATIO
     )
     anticipation = proximity * centering * config.TEACHER_ANTICIPATION_DISTANCE
-    return current_exit + outgoing * anticipation
+
+    signed_distance = float(state[31]) * config.OBSERVATION_POSITION_SCALE
+    body_offset_from_gate = -target_local
+    body_in_gate_plane = body_offset_from_gate - signed_distance * gate_normal_local
+    center_correction = -config.TEACHER_GATE_LOCAL_CORRECTION_GAIN * body_in_gate_plane
+    gate_local_offset = float(np.hypot(state[35], state[36]))
+    correction_weight = _smoothstep(min(gate_local_offset / 0.8, 1.0))
+    return current_exit + outgoing * anticipation + center_correction * correction_weight
+
+
+def teacher_target_speed(observation: NDArray[np.floating]) -> float:
+    """Return a lower target speed for sharp upcoming turns."""
+    state = _validated_state(observation)
+    turn_fraction = min(abs(float(state[42])), 1.0)
+    slowdown = _smoothstep(turn_fraction)
+    return float(
+        config.TEACHER_TARGET_SPEED
+        - (config.TEACHER_TARGET_SPEED - config.TEACHER_MIN_TURN_SPEED) * slowdown
+    )
 
 
 def racing_motor_action(
@@ -67,10 +85,12 @@ def racing_motor_action(
     local_velocity = state[18:21] * config.OBSERVATION_LINEAR_SPEED_SCALE
     world_up_local = state[21:24]
     local_angular_velocity = state[24:27] * config.OBSERVATION_ANGULAR_SPEED_SCALE
-
     lookahead_local = teacher_lookahead_target(state)
     direction_norm = max(float(np.linalg.norm(lookahead_local)), 1e-8)
-    desired_velocity = config.TEACHER_TARGET_SPEED * lookahead_local / direction_norm
+    desired_velocity = teacher_target_speed(state) * lookahead_local / direction_norm
+    gate_normal_local = state[3:6]
+    lateral_velocity = local_velocity - (local_velocity @ gate_normal_local) * gate_normal_local
+    desired_velocity -= config.TEACHER_LATERAL_VELOCITY_DAMPING * lateral_velocity
     desired_acceleration = (
         config.TEACHER_POSITION_GAIN * lookahead_local
         + config.TEACHER_VELOCITY_GAIN * (desired_velocity - local_velocity)
@@ -121,4 +141,5 @@ def racing_motor_action(
         ],
         dtype=np.float64,
     )
-    return np.clip(motors, 0.0, 1.0).astype(np.float32)
+    side_thrusters = np.full(2, 0.5, dtype=np.float64)
+    return np.clip(np.concatenate((motors, side_thrusters)), 0.0, 1.0).astype(np.float32)

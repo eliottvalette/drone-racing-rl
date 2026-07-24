@@ -26,11 +26,16 @@ class DroneActor(nn.Module):
         observation_size: int,
         action_size: int,
         hidden_size: int = 256,
-        initial_motor_command: float = 0.5,
+        initial_motor_command: float | Tensor = 0.5,
     ) -> None:
         super().__init__()
-        if not 0.0 < initial_motor_command < 1.0:
-            raise ValueError("initial_motor_command must be strictly inside (0, 1)")
+        initial_command = torch.as_tensor(initial_motor_command, dtype=torch.float32)
+        if initial_command.ndim == 0:
+            initial_command = initial_command.expand(action_size)
+        if initial_command.shape != (action_size,):
+            raise ValueError(f"initial_motor_command must be scalar or shape ({action_size},)")
+        if not torch.all((initial_command > 0.0) & (initial_command < 1.0)):
+            raise ValueError("initial_motor_command values must be strictly inside (0, 1)")
         self.backbone = nn.Sequential(
             nn.Linear(observation_size, hidden_size),
             nn.Tanh(),
@@ -45,8 +50,9 @@ class DroneActor(nn.Module):
         self.log_standard_deviation = nn.Parameter(initial_standard_deviation.log())
         _initialize_hidden_layers(self.backbone)
         nn.init.zeros_(self.mean_head.weight)
-        initial_logit = math.log(initial_motor_command / (1.0 - initial_motor_command))
-        nn.init.constant_(self.mean_head.bias, initial_logit)
+        initial_logit = torch.log(initial_command / (1.0 - initial_command))
+        with torch.no_grad():
+            self.mean_head.bias.copy_(initial_logit)
 
     def latent_mean(self, observations: Tensor) -> Tensor:
         return self.mean_head(self.backbone(observations))

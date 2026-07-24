@@ -17,6 +17,8 @@ MOTOR_GAUGE_COLORS = (
     (90, 195, 255),
     (105, 220, 145),
     (190, 135, 255),
+    (255, 210, 85),
+    (245, 115, 220),
 )
 
 
@@ -54,8 +56,10 @@ class DroneRenderer:
 
     def _draw_motor_gauges(self, motor_commands: np.ndarray, x: int, y: int) -> None:
         commands = np.asarray(motor_commands, dtype=np.float64)
-        if commands.shape != (4,):
-            raise ValueError(f"Expected four motor commands, got shape {commands.shape}")
+        if commands.shape != (config.ACTION_SIZE,):
+            raise ValueError(
+                f"Expected {config.ACTION_SIZE} motor commands, got shape {commands.shape}"
+            )
 
         self.screen.blit(self.small_font.render("MOTORS", True, (180, 188, 195)), (x, y))
         gauge_top = y + 21
@@ -165,6 +169,35 @@ class DroneRenderer:
                     radius,
                     3,
                 )
+        side_points = [
+            center + rotation @ point for point in drone.side_thruster_positions_body
+        ]
+        side_directions = [rotation @ direction for direction in drone.side_thruster_directions_body]
+        for index, (thruster, direction) in enumerate(zip(side_points, side_directions, strict=True)):
+            thruster_projected = self.camera.project(thruster)
+            if thruster_projected is None:
+                continue
+            command_index = 4 + index
+            command = float(motor_commands[command_index])
+            thrust_scale = (command - 0.5) * 2.0
+            exhaust_end = thruster - direction * thrust_scale * 0.75
+            exhaust_projected = self.camera.project(exhaust_end)
+            if exhaust_projected is not None:
+                pygame.draw.line(
+                    self.screen,
+                    MOTOR_GAUGE_COLORS[command_index],
+                    thruster_projected[:2],
+                    exhaust_projected[:2],
+                    4,
+                )
+            radius = max(4, int(18 / max(thruster_projected[2], 0.2)))
+            pygame.draw.circle(
+                self.screen,
+                MOTOR_GAUGE_COLORS[command_index],
+                thruster_projected[:2],
+                radius,
+                3,
+            )
 
         up = rotation[:, 1]
         speed = float(np.linalg.norm(drone.body.linear_velocity))
@@ -182,8 +215,8 @@ class DroneRenderer:
         self._draw_motor_gauges(motor_commands, x=18, y=24 + len(lines) * 24)
 
         help_lines = (
-            "1-4: augmenter chaque moteur | 5-8: diminuer",
-            "Tab: agent/manuel | H: hover | 0: couper | Espace: reset | Échap: quitter",
+            "1-4/9/0: augmenter moteurs | 5-8/O/P: diminuer",
+            "Tab: agent/manuel | H: neutre | C: couper | Espace: reset | Échap: quitter",
             "Caméra Z/S Q/D A/E | flèches: tourner",
         )
         for row, line in enumerate(help_lines):

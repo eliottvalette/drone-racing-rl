@@ -9,10 +9,11 @@ from tests.benchmarks.run import run_scenario, scenarios
 def test_long_hover_has_no_numerical_drift() -> None:
     env = DroneEnv(rendering=False, headless=True)
     env.reset(seed=43)
-    env.drone.motor_thrusts.fill(env.drone.body.mass * 9.81 / 4.0)
+    env.drone.motor_thrusts[:4].fill(env.drone.body.mass * 9.81 / 4.0)
+    env.drone.motor_thrusts[4:].fill(0.0)
     start = env.drone.body.position.copy()
     for _ in range(2_000):
-        env.step(np.full(4, env.hover_command))
+        env.step(env.drone.neutral_commands)
     assert np.linalg.norm(env.drone.body.position - start) < 1e-6
     assert abs(np.linalg.norm(env.drone.body.orientation) - 1.0) < 1e-12
     env.close()

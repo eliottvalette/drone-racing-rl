@@ -14,7 +14,7 @@ from torch import Tensor
 import config
 from model import DroneActor, DroneCritic
 
-CHECKPOINT_FORMAT_VERSION = 12
+CHECKPOINT_FORMAT_VERSION = 14
 LOG_TWO_PI = float(np.log(2.0 * np.pi))
 CHECKPOINT_CONFIG_KEYS = (
     "COURSE_ID",
@@ -35,10 +35,18 @@ CHECKPOINT_CONFIG_KEYS = (
     "POLICY_EXPLORATION_PRECISE_DISTANCE",
     "POLICY_NEAR_GATE_EXPLORATION_SCALE",
     "RESTORE_BEST_ACTOR_ON_REGRESSION",
+    "TEACHER_TARGET_SPEED",
+    "TEACHER_MIN_TURN_SPEED",
+    "TEACHER_ANTICIPATION_START_DISTANCE",
+    "TEACHER_ANTICIPATION_DISTANCE",
+    "TEACHER_ANTICIPATION_MAX_RADIAL_RATIO",
+    "TEACHER_GATE_LOCAL_CORRECTION_GAIN",
+    "TEACHER_LATERAL_VELOCITY_DAMPING",
     "TEACHER_REGULARIZATION_START",
     "TEACHER_REGULARIZATION_EPISODES",
     "TRAIN_DEVICE",
     "MODEL_HIDDEN_SIZE",
+    "ACTION_SIZE",
     "OBSERVATION_SIZE",
     "OBSERVATION_POSITION_SCALE",
     "OBSERVATION_LINEAR_SPEED_SCALE",
@@ -50,8 +58,15 @@ CHECKPOINT_CONFIG_KEYS = (
     "GATE_ALIGNMENT_REWARD_WEIGHT",
     "MIN_CENTERED_GATE_REWARD",
     "MAX_CENTERED_GATE_REWARD",
-    "FAST_GATE_BONUS",
-    "GATE_SPEED_BONUS_WINDOW_SECONDS",
+    "SEGMENT_PROGRESS_REWARD_WEIGHT",
+    "GATE_RADIAL_COMFORT_RATIO",
+    "GATE_RADIAL_OFFSET_PENALTY",
+    "GATE_CLEARANCE_APPROACH_DISTANCE",
+    "GATE_CLEARANCE_MARGIN_TARGET_RATIO",
+    "GATE_CLEARANCE_MARGIN_PENALTY",
+    "GATE_CLEARANCE_RADIAL_PENALTY",
+    "SIDE_THRUSTER_OFFSET",
+    "MAX_SIDE_THRUST",
     "TEACHER_MAX_COLLECTIVE_ADJUSTMENT",
     "TEACHER_MAX_DIFFERENTIAL_THRUST",
 )
@@ -137,11 +152,13 @@ class PPOAgent:
         self.action_size = action_size
         self.hover_command = hover_command
         self.device = torch.device(device)
+        initial_action_command = torch.full((action_size,), 0.5, device=self.device)
+        initial_action_command[: min(4, action_size)] = float(hover_command)
         self.actor = DroneActor(
             observation_size,
             action_size,
             config.MODEL_HIDDEN_SIZE,
-            initial_motor_command=hover_command,
+            initial_motor_command=initial_action_command,
         ).to(self.device)
         self.critic = DroneCritic(observation_size, config.MODEL_HIDDEN_SIZE).to(self.device)
         actor_learning_rate = (
@@ -535,11 +552,13 @@ class DronePolicyPlayer:
     ) -> DronePolicyPlayer:
         checkpoint = torch.load(source, map_location=device, weights_only=False)
         _validate_checkpoint(checkpoint, source)
+        initial_action_command = torch.full((action_size,), 0.5)
+        initial_action_command[: min(4, action_size)] = float(hover_command)
         actor = DroneActor(
             observation_size,
             action_size,
             config.MODEL_HIDDEN_SIZE,
-            initial_motor_command=hover_command,
+            initial_motor_command=initial_action_command,
         )
         actor.load_state_dict(checkpoint["actor"])
         return cls(

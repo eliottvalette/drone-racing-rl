@@ -42,7 +42,8 @@ def collect_runtime_hotspots(iterations: int = 200) -> dict[str, float]:
         step_seconds = _elapsed_seconds(lambda: env.step(action), iterations)
 
         env.reset(seed=config.SEED)
-        env.drone.motor_thrusts.fill(env.drone.body.mass * 9.81 / 4.0)
+        env.drone.motor_thrusts[:4].fill(env.drone.body.mass * 9.81 / 4.0)
+        env.drone.motor_thrusts[4:].fill(0.0)
         propulsion_seconds = _elapsed_seconds(env.drone.apply_propulsion, iterations)
 
         return {

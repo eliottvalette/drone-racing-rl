@@ -111,7 +111,7 @@ def test_ppo_update_is_finite_and_checkpoint_round_trips(tmp_path: Path) -> None
     observation = env.reset(seed=43)
     agent = PPOAgent(
         observation_size=config.OBSERVATION_SIZE,
-        action_size=4,
+        action_size=config.ACTION_SIZE,
         hover_command=env.hover_command,
         device="cpu",
     )
@@ -132,7 +132,7 @@ def test_ppo_update_is_finite_and_checkpoint_round_trips(tmp_path: Path) -> None
     agent.save(checkpoint)
     restored = PPOAgent(
         observation_size=config.OBSERVATION_SIZE,
-        action_size=4,
+        action_size=config.ACTION_SIZE,
         hover_command=env.hover_command,
         device="cpu",
     )
@@ -146,7 +146,7 @@ def test_ppo_update_is_finite_and_checkpoint_round_trips(tmp_path: Path) -> None
 def test_empty_update_and_invalid_observation_are_handled() -> None:
     agent = PPOAgent(
         observation_size=config.OBSERVATION_SIZE,
-        action_size=4,
+        action_size=config.ACTION_SIZE,
         hover_command=0.49,
         device="cpu",
     )
@@ -160,13 +160,19 @@ def test_empty_update_and_invalid_observation_are_handled() -> None:
 def test_agent_outputs_direct_motor_targets_and_stores_only_internal_logits() -> None:
     env = DroneEnv()
     observation = env.reset(seed=43)
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, env.hover_command, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, env.hover_command, "cpu")
     motor_action, action_info = agent.act(observation, deterministic=True)
     agent.store(observation, action_info, 1.0, False, False)
-    np.testing.assert_allclose(motor_action, np.full(4, env.hover_command), atol=1e-4)
+    np.testing.assert_allclose(motor_action, env.drone.neutral_commands, atol=1e-4)
+    expected_logits = np.concatenate(
+        (
+            np.full(4, np.log(env.hover_command / (1.0 - env.hover_command))),
+            np.zeros(2),
+        )
+    )
     np.testing.assert_allclose(
         agent.buffer.action_logits[0],
-        np.full(4, np.log(env.hover_command / (1.0 - env.hover_command))),
+        expected_logits,
         atol=1e-4,
     )
     env.close()
@@ -195,7 +201,7 @@ def test_device_selection_keeps_cuda_support(monkeypatch) -> None:
 
 def test_deterministic_evaluation_reports_episode_metrics() -> None:
     env = DroneEnv()
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, env.hover_command, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, env.hover_command, "cpu")
     metrics = evaluate_agent(agent, env, episodes=1, max_steps=2)
     assert metrics["eval_episode_length"] == 2.0
     assert metrics["eval_survival_rate"] == 1.0
@@ -227,15 +233,15 @@ def test_curriculum_and_teacher_dataset_are_deterministic() -> None:
         env, episodes=2, steps_per_episode=3
     )
     assert observations.shape == (6, config.OBSERVATION_SIZE)
-    assert targets.shape == (6, 4)
+    assert targets.shape == (6, config.ACTION_SIZE)
     np.testing.assert_array_equal(observations, repeated_observations)
     np.testing.assert_array_equal(targets, repeated_targets)
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, env.hover_command, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, env.hover_command, "cpu")
     student_observations, student_targets = collect_student_teacher_dataset(
         agent, env, episodes=2, steps_per_episode=3
     )
     assert student_observations.shape == (6, config.OBSERVATION_SIZE)
-    assert student_targets.shape == (6, 4)
+    assert student_targets.shape == (6, config.ACTION_SIZE)
     env.close()
 
 
@@ -267,12 +273,12 @@ def test_evaluation_can_be_disabled_independently_of_its_interval() -> None:
 
 
 def test_pretrained_model_loading_is_configurable(tmp_path: Path) -> None:
-    source = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    source = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
     source.actor.mean_head.weight.data.fill_(0.125)
     checkpoint = tmp_path / "pretrained.pt"
     source.save(checkpoint)
 
-    initialized = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    initialized = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
     assert load_pretrained_model(initialized, enabled=True, source=checkpoint)
     np.testing.assert_allclose(
         initialized.actor.mean_head.weight.detach().numpy(),
@@ -284,13 +290,13 @@ def test_pretrained_model_loading_is_configurable(tmp_path: Path) -> None:
 
 
 def test_actor_rollback_restores_policy_but_keeps_trained_critic(tmp_path: Path) -> None:
-    best = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    best = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
     best.actor.mean_head.weight.data.fill_(0.125)
     best.critic.network[-1].weight.data.fill_(0.25)
     checkpoint = tmp_path / "best.pt"
     best.save(checkpoint)
 
-    current = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    current = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
     current.actor.mean_head.weight.data.fill_(-0.5)
     current.critic.network[-1].weight.data.fill_(0.75)
     critic_before = current.critic.network[-1].weight.detach().clone()
@@ -312,7 +318,7 @@ def test_actor_rollback_restores_policy_but_keeps_trained_critic(tmp_path: Path)
 def test_legacy_checkpoint_is_rejected_with_clear_message(tmp_path: Path) -> None:
     checkpoint = tmp_path / "legacy.pt"
     torch.save({"actor": {}}, checkpoint)
-    agent = PPOAgent(config.OBSERVATION_SIZE, 4, 0.49, "cpu")
+    agent = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, 0.49, "cpu")
     with pytest.raises(ValueError, match="incompatible checkpoint format"):
         agent.load(checkpoint)
 
@@ -345,7 +351,7 @@ def test_training_entrypoint_runs_a_tiny_episode(
     assert (tmp_path / "plots" / "training_metrics.png").exists()
     assert (tmp_path / "plots" / "training_metrics.json").exists()
     restored_env = DroneEnv()
-    restored = PPOAgent(config.OBSERVATION_SIZE, 4, restored_env.hover_command, "cpu")
+    restored = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, restored_env.hover_command, "cpu")
     restored.load(tmp_path / "tiny.pt")
     checkpoint = torch.load(tmp_path / "tiny.pt", map_location="cpu", weights_only=False)
     assert checkpoint["format_version"] == CHECKPOINT_FORMAT_VERSION
