@@ -14,6 +14,13 @@ import numpy as np
 
 TRACK_SPEED_METRIC_PREFIX = "track_mean_speed_segment_"
 TRACK_QUARTERS_PER_SEGMENT = 4
+SCATTER_RAW_METRICS = frozenset(
+    {
+        "episode_reward",
+        "valid_crossings",
+        "invalid_crossings",
+    }
+)
 
 
 class DataCollector:
@@ -67,7 +74,17 @@ class DataCollector:
             values = self.metrics.get(name, [])
             axis.set_title(name.replace("_", " ").title())
             if values:
-                axis.plot(values, linewidth=1.0, alpha=0.8, color="#7BDFF2")
+                if name in SCATTER_RAW_METRICS:
+                    axis.scatter(
+                        range(len(values)),
+                        values,
+                        s=9,
+                        alpha=0.55,
+                        color="#7BDFF2",
+                        linewidths=0,
+                    )
+                else:
+                    axis.plot(values, linewidth=1.0, alpha=0.8, color="#7BDFF2")
                 if len(values) >= 10:
                     kernel = np.ones(10) / 10.0
                     smoothed = np.convolve(values, kernel, mode="valid")

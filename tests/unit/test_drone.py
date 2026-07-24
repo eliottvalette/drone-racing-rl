@@ -78,10 +78,17 @@ def test_cw_ccw_imbalance_generates_yaw_only() -> None:
     assert drone.body.torque_accumulator[2] == pytest.approx(0.0, abs=1e-12)
 
 
-def test_side_thrusters_generate_differential_yaw() -> None:
+def test_side_thrusters_generate_opposing_yaw_when_individually_fired() -> None:
     drone = make_drone()
-    drone.motor_thrusts[:] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+    drone.motor_thrusts[:] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
     drone.apply_propulsion()
+    left_yaw = drone.body.torque_accumulator[1]
 
-    assert drone.body.force_accumulator[2] == pytest.approx(0.0, abs=1e-12)
-    assert drone.body.torque_accumulator[1] > 0.0
+    drone.body.clear_accumulators()
+    drone.motor_thrusts[:] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    drone.apply_propulsion()
+    right_yaw = drone.body.torque_accumulator[1]
+
+    assert left_yaw > 0.0
+    assert right_yaw < 0.0
+    assert abs(left_yaw) == pytest.approx(abs(right_yaw), rel=1e-12)

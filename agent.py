@@ -14,7 +14,6 @@ from torch import Tensor
 import config
 from model import DroneActor, DroneCritic
 
-CHECKPOINT_FORMAT_VERSION = 14
 LOG_TWO_PI = float(np.log(2.0 * np.pi))
 CHECKPOINT_CONFIG_KEYS = (
     "COURSE_ID",
@@ -56,6 +55,11 @@ CHECKPOINT_CONFIG_KEYS = (
     "LATE_TIME_PENALTY",
     "GATE_ALIGNMENT_APPROACH_DISTANCE",
     "GATE_ALIGNMENT_REWARD_WEIGHT",
+    "FORWARD_ALIGNMENT_REWARD_WEIGHT",
+    "FORWARD_ALIGNMENT_APPROACH_DISTANCE",
+    "TEACHER_YAW_ALIGNMENT_GAIN",
+    "TEACHER_MAX_SIDE_ACCELERATION",
+    "TEACHER_MAX_SIDE_YAW_COMMAND",
     "MIN_CENTERED_GATE_REWARD",
     "MAX_CENTERED_GATE_REWARD",
     "SEGMENT_PROGRESS_REWARD_WEIGHT",
@@ -126,10 +130,10 @@ def normal_entropy(log_standard_deviation: Tensor) -> Tensor:
 
 
 def _validate_checkpoint(checkpoint: dict[str, Any], source: Path) -> None:
-    if checkpoint.get("format_version") != CHECKPOINT_FORMAT_VERSION:
+    if checkpoint.get("format_version") != config.CHECKPOINT_FORMAT_VERSION:
         raise ValueError(
             f"incompatible checkpoint format in {source}; expected version "
-            f"{CHECKPOINT_FORMAT_VERSION}. Retrain or migrate the checkpoint."
+            f"{config.CHECKPOINT_FORMAT_VERSION}. Retrain or migrate the checkpoint."
         )
 
 
@@ -461,7 +465,7 @@ class PPOAgent:
         destination.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
-                "format_version": CHECKPOINT_FORMAT_VERSION,
+                "format_version": config.CHECKPOINT_FORMAT_VERSION,
                 "actor": self.actor.state_dict(),
                 "critic": self.critic.state_dict(),
                 "agent_spec": {

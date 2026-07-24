@@ -123,6 +123,24 @@ def gate_clearance_penalty(
     )
 
 
+def forward_alignment_penalty(
+    body_forward: NDArray[np.floating],
+    course_direction: NDArray[np.floating],
+    signed_distance: float,
+) -> float:
+    if not np.isfinite(signed_distance):
+        raise ValueError("signed_distance must be finite")
+    alignment, _ = forward_alignment_features(body_forward, course_direction)
+    approach_weight = float(
+        np.clip(
+            1.0 - abs(signed_distance) / config.FORWARD_ALIGNMENT_APPROACH_DISTANCE,
+            0.0,
+            1.0,
+        )
+    )
+    return float(config.FORWARD_ALIGNMENT_REWARD_WEIGHT * approach_weight * (1.0 - alignment))
+
+
 def gate_frame_axes(gate: Gate) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Return stable right/up axes spanning the gate plane."""
     gravity_norm = float(np.linalg.norm(config.GRAVITY))
@@ -163,6 +181,31 @@ def signed_horizontal_turn_fraction(
     signed_cross_y = float(entry[2] * exit_direction[0] - entry[0] * exit_direction[2])
     dot = float(np.clip(entry @ exit_direction, -1.0, 1.0))
     return float(np.arctan2(signed_cross_y, dot) / np.pi)
+
+
+def forward_alignment_features(
+    body_forward: NDArray[np.floating],
+    course_direction: NDArray[np.floating],
+) -> tuple[float, float]:
+    """Return forward/course dot and signed yaw error around world up."""
+    forward = np.asarray(body_forward, dtype=np.float64).copy()
+    direction = np.asarray(course_direction, dtype=np.float64).copy()
+    if forward.shape != (3,) or direction.shape != (3,):
+        raise ValueError("Alignment vectors must be 3D")
+    if not np.all(np.isfinite(forward)) or not np.all(np.isfinite(direction)):
+        raise ValueError("Alignment vectors must be finite")
+    forward[1] = 0.0
+    direction[1] = 0.0
+    forward_norm = float(np.linalg.norm(forward))
+    direction_norm = float(np.linalg.norm(direction))
+    if forward_norm <= 1e-12 or direction_norm <= 1e-12:
+        return 1.0, 0.0
+    forward /= forward_norm
+    direction /= direction_norm
+    dot = float(np.clip(forward @ direction, -1.0, 1.0))
+    signed_cross_y = float(forward[2] * direction[0] - forward[0] * direction[2])
+    yaw_error = float(np.arctan2(signed_cross_y, dot) / np.pi)
+    return dot, yaw_error
 
 
 def segment_time_penalty(segment_time: float) -> float:
@@ -275,7 +318,6 @@ class DroneEnv:
         self.start_gate_index = self.course.target_index
         self.invalid_crossing_details: dict[str, int] = {}
         self.step_count = 0
-        self.inverted_steps = 0
         self.previous_action = np.zeros(config.ACTION_SIZE, dtype=np.float64)
         self.last_reward = 0.0
         self.last_done_reason = "running"
@@ -390,7 +432,6 @@ class DroneEnv:
             orientation = quaternion_from_euler(0.0, heading, 0.0)
             self._build_world(self.spawn_position, orientation)
         self.step_count = 0
-        self.inverted_steps = 0
         self.previous_action[:] = self.drone.neutral_commands
         self.last_reward = 0.0
         self.last_done_reason = "running"
@@ -457,11 +498,22 @@ class DroneEnv:
                     clearance_points = self._clearance_points()
                 return clearance_points
 
+            def reject_misaligned_crossing(gate_index: int) -> CrossingReason | None:
+                gate = self.course.gates[gate_index]
+                forward_alignment, _ = forward_alignment_features(
+                    self.drone.body.rotation_matrix[:, 2],
+                    gate.normal,
+                )
+                if forward_alignment < config.GATE_FORWARD_ALIGNMENT_MIN_DOT:
+                    return CrossingReason.ALIGNMENT
+                return None
+
             event = self.course.observe_motion_lazy(
                 previous_center,
                 self.drone.body.position,
                 clearance_points_for_crossing,
                 simulation_time,
+                reject_misaligned_crossing,
             )
             if event.kind is CrossingKind.VALID:
                 self.step_valid_crossings += 1
@@ -526,16 +578,12 @@ class DroneEnv:
         self.step_progress = float(np.clip(distance_before - distance_after, -1.0, 1.0))
 
         upright = float(self.drone.body.rotation_matrix[1, 1])
-        if upright < 0.0:
-            self.inverted_steps += 1
-        else:
-            self.inverted_steps = 0
 
         terminated, reason = self._termination()
         truncated = self.step_count >= self.max_episode_steps
         if truncated and not terminated:
             reason = "time_limit"
-        reward = self._reward(clipped_action, upright, terminated)
+        reward = self._reward(clipped_action, terminated)
         self.previous_action = clipped_action.copy()
         self.last_reward = reward
         self.last_done_reason = reason
@@ -551,6 +599,8 @@ class DroneEnv:
             return True, "reverse_crossing"
         if self.last_crossing.reason is CrossingReason.CLEARANCE:
             return True, "clearance_failure"
+        if self.last_crossing.reason is CrossingReason.ALIGNMENT:
+            return True, "alignment_failure"
         if self.last_crossing.reason is CrossingReason.WRONG_ORDER:
             return True, "wrong_order_crossing"
         if self.steps_without_progress >= config.STAGNATION_TIMEOUT_STEPS:
@@ -559,8 +609,6 @@ class DroneEnv:
             self.world.contact_solver.active_contact_indices
         ):
             return True, "ground_contact"
-        if self.inverted_steps >= config.INVERTED_GRACE_STEPS:
-            return True, "inverted"
         horizontal_distance = float(np.linalg.norm(body.position[[0, 2]]))
         if (
             horizontal_distance > config.MAX_HORIZONTAL_DISTANCE
@@ -569,7 +617,7 @@ class DroneEnv:
             return True, "out_of_bounds"
         return False, "running"
 
-    def _reward(self, action: NDArray[np.float64], upright: float, terminated: bool) -> float:
+    def _reward(self, action: NDArray[np.float64], terminated: bool) -> float:
         body = self.drone.body
         reward = self.step_gate_passage_reward
         reward += self.step_alignment_reward
@@ -583,7 +631,15 @@ class DroneEnv:
             body.position,
             self._clearance_points(),
         )
-        reward -= config.UPRIGHT_REWARD_WEIGHT * (1.0 - upright)
+        course_direction = self.course.target_gate.center - body.position
+        next_direction = self.course.next_gate.center - self.course.target_gate.center
+        if np.linalg.norm(next_direction) > 1e-12:
+            course_direction = course_direction + next_direction
+        reward -= forward_alignment_penalty(
+            body.rotation_matrix[:, 2],
+            course_direction,
+            self.course.target_gate.signed_distance(body.position),
+        )
         reward -= config.ANGULAR_SPEED_PENALTY * min(
             float(body.angular_velocity @ body.angular_velocity), 25.0
         )
@@ -644,6 +700,11 @@ class DroneEnv:
         if gravity_norm <= 1e-12:
             raise RuntimeError("Observation requires non-zero gravity")
         world_up = -config.GRAVITY / gravity_norm
+        course_direction = target.center - body.position + exit_vector
+        forward_alignment, yaw_error = forward_alignment_features(
+            rotation[:, 2],
+            course_direction,
+        )
         observation = np.concatenate(
             [
                 rotation.T @ (target.center - body.position)
@@ -691,6 +752,7 @@ class DroneEnv:
                     dtype=np.float64,
                 ),
                 self.drone.motor_thrusts[4:] / self.drone.max_side_thrust,
+                np.array([forward_alignment, yaw_error], dtype=np.float64),
             ]
         ).astype(np.float32)
         if observation.shape != (config.OBSERVATION_SIZE,):

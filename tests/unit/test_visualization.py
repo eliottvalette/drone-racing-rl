@@ -52,3 +52,57 @@ def test_training_dashboard_plots_track_speed_instead_of_laps(tmp_path: Path) ->
     destination = collector.plot()
     assert destination.exists()
     assert collector._track_speed_windows() == ([0.0, 1.0], [19.0, 20.0], ["S1.1", "S1.2"])
+
+
+def test_training_dashboard_uses_scatter_for_raw_episode_metrics(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    collector = DataCollector(tmp_path)
+    for index in range(12):
+        collector.add(
+            episode_reward=float(index),
+            valid_crossings=float(index % 3),
+            invalid_crossings=float(index % 2),
+            eval_valid_gates_per_minute=float(index),
+            eval_mean_segment_seconds=float(index),
+        )
+
+    scatter_calls: list[str] = []
+    plot_calls: list[str] = []
+    original_scatter = None
+    original_plot = None
+
+    def wrap_axis(axis):
+        nonlocal original_scatter, original_plot
+        original_scatter = axis.scatter
+        original_plot = axis.plot
+
+        def scatter(*args, **kwargs):
+            scatter_calls.append(axis.get_title())
+            return original_scatter(*args, **kwargs)
+
+        def plot(*args, **kwargs):
+            plot_calls.append(axis.get_title())
+            return original_plot(*args, **kwargs)
+
+        axis.scatter = scatter
+        axis.plot = plot
+        return axis
+
+    import visualization
+
+    original_subplots = visualization.plt.subplots
+
+    def subplots(*args, **kwargs):
+        figure, axes = original_subplots(*args, **kwargs)
+        for axis in axes.flat:
+            wrap_axis(axis)
+        return figure, axes
+
+    monkeypatch.setattr(visualization.plt, "subplots", subplots)
+
+    collector.plot()
+
+    assert {"Episode Reward", "Valid Crossings", "Invalid Crossings"} <= set(scatter_calls)
+    assert "Eval Valid Gates Per Minute" in plot_calls

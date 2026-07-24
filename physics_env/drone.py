@@ -64,7 +64,7 @@ class Drone:
         self.side_thruster_directions_body = np.array(
             [
                 [0.0, 0.0, 1.0],
-                [0.0, 0.0, -1.0],
+                [0.0, 0.0, 1.0],
             ],
             dtype=np.float64,
         )

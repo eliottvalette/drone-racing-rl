@@ -25,6 +25,7 @@ class CrossingReason(str, Enum):
     VALID = "valid"
     WRONG_ORDER = "wrong_order"
     CLEARANCE = "clearance"
+    ALIGNMENT = "alignment"
     REVERSE = "reverse"
 
 
@@ -138,6 +139,7 @@ class Course:
         current_center: NDArray[np.floating],
         clearance_points_factory: Callable[[], NDArray[np.floating]],
         simulation_time: float,
+        valid_crossing_rejection: Callable[[int], CrossingReason | None] | None = None,
     ) -> CrossingEvent:
         previous = np.asarray(previous_center, dtype=np.float64)
         current = np.asarray(current_center, dtype=np.float64)
@@ -200,6 +202,15 @@ class Course:
                     gate_index=gate_index,
                     reason=CrossingReason.CLEARANCE,
                 )
+            if valid_crossing_rejection is not None:
+                rejection_reason = valid_crossing_rejection(gate_index)
+                if rejection_reason is not None:
+                    self.invalid_crossings += 1
+                    return CrossingEvent(
+                        kind=CrossingKind.INVALID,
+                        gate_index=gate_index,
+                        reason=rejection_reason,
+                    )
 
             segment_time = max(0.0, float(simulation_time) - self.last_valid_time)
             self.last_valid_time = float(simulation_time)

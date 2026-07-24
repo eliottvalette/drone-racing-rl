@@ -12,7 +12,7 @@ def test_teacher_accelerates_toward_the_first_gate() -> None:
     assert motors.shape == (config.ACTION_SIZE,)
     assert np.all(np.isfinite(motors))
     assert np.all((motors >= 0.0) & (motors <= 1.0))
-    np.testing.assert_allclose(motors[4:], np.full(2, 0.5), atol=1e-7)
+    assert np.linalg.norm(motors[4:] - 0.5) > 0.01
     assert np.linalg.norm(motors - env.hover_command) > 0.01
     env.close()
 
@@ -83,3 +83,13 @@ def test_teacher_prioritizes_current_gate_when_badly_centered() -> None:
         teacher_lookahead_target(right_state),
         atol=1e-7,
     )
+
+
+def test_teacher_uses_side_thrusters_for_yaw_alignment() -> None:
+    state = _centered_gate_state(np.array([0.0, 0.0, 10.0]))
+    state[48] = 0.5
+
+    motors = racing_motor_action(state, hover_command=0.5)
+
+    assert motors[4] > motors[5]
+    assert np.linalg.norm(motors[4:] - 0.5) > 0.01

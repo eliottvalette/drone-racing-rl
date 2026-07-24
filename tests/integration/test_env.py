@@ -5,6 +5,8 @@ import config
 from env import (
     ControlMode,
     DroneEnv,
+    forward_alignment_features,
+    forward_alignment_penalty,
     gate_alignment_potential,
     gate_centering_fraction,
     gate_clearance_penalty,
@@ -16,6 +18,7 @@ from env import (
     signed_horizontal_turn_fraction,
     toggle_control_mode,
 )
+from physics_env.math3d import quaternion_from_euler
 from physics_env import Gate
 
 
@@ -257,6 +260,20 @@ def test_observation_is_a_normalized_relative_three_gate_chain() -> None:
         ],
         atol=1e-7,
     )
+    np.testing.assert_allclose(
+        observation[45:47],
+        env.drone.motor_thrusts[4:] / env.drone.max_side_thrust,
+        atol=1e-7,
+    )
+    forward_alignment, yaw_error = forward_alignment_features(
+        body.rotation_matrix[:, 2],
+        current.center - body.position + exit_vector,
+    )
+    np.testing.assert_allclose(
+        observation[47:49],
+        [forward_alignment, yaw_error],
+        atol=1e-7,
+    )
     env.close()
 
 
@@ -278,9 +295,6 @@ def test_termination_reasons_are_explicit() -> None:
     env = DroneEnv(rendering=False, headless=True)
     env.drone.body.position[0] = config.MAX_HORIZONTAL_DISTANCE + 1.0
     assert env._termination() == (True, "out_of_bounds")
-    env.reset()
-    env.inverted_steps = 15
-    assert env._termination() == (True, "inverted")
     env.reset()
     env.drone.body.position[0] = np.nan
     assert env._termination() == (True, "non_finite")
@@ -427,7 +441,7 @@ def test_reward_remains_finite_for_extreme_but_finite_motion() -> None:
     env.drone.body.position[1] = 9.0
     env.drone.body.linear_velocity[:] = 100.0
     env.drone.body.angular_velocity[:] = 100.0
-    reward = env._reward(np.ones(config.ACTION_SIZE), upright=-1.0, terminated=False)
+    reward = env._reward(np.ones(config.ACTION_SIZE), terminated=False)
     assert np.isfinite(reward)
     env.close()
 
@@ -520,13 +534,13 @@ def test_reward_uses_continuous_progress_and_centered_gate_crossings() -> None:
     env = DroneEnv()
     action = env.drone.neutral_commands
     env.drone.body.position[:] = env.course.target_gate.center
-    hover_reward = env._reward(action, upright=1.0, terminated=False)
+    hover_reward = env._reward(action, terminated=False)
     env.step_progress = 1.0
-    progress_reward = env._reward(action, upright=1.0, terminated=False)
+    progress_reward = env._reward(action, terminated=False)
     env.step_gate_passage_reward = gate_passage_reward(4.0, centering_fraction=1.0)
-    slow_gate_reward = env._reward(action, upright=1.0, terminated=False)
+    slow_gate_reward = env._reward(action, terminated=False)
     env.step_gate_passage_reward = gate_passage_reward(1.0, centering_fraction=1.0)
-    fast_gate_reward = env._reward(action, upright=1.0, terminated=False)
+    fast_gate_reward = env._reward(action, terminated=False)
 
     assert progress_reward == pytest.approx(
         hover_reward + config.SEGMENT_PROGRESS_REWARD_WEIGHT
@@ -746,6 +760,38 @@ def test_gate_clearance_penalty_increases_near_plane_edge() -> None:
             body_position=np.array([0.0, np.nan, 0.0]),
             clearance_points=compact_geometry,
         )
+
+
+def test_forward_alignment_penalty_prefers_nose_first_flight() -> None:
+    course_direction = np.array([0.0, 0.0, 1.0])
+    aligned = np.array([0.0, 0.0, 1.0])
+    sideways = np.array([1.0, 0.0, 0.0])
+    backward = np.array([0.0, 0.0, -1.0])
+
+    assert forward_alignment_penalty(aligned, course_direction, 0.0) == pytest.approx(0.0)
+    assert forward_alignment_penalty(sideways, course_direction, 0.0) > 0.0
+    assert forward_alignment_penalty(backward, course_direction, 0.0) > (
+        forward_alignment_penalty(sideways, course_direction, 0.0)
+    )
+    assert forward_alignment_penalty(backward, course_direction, 99.0) == pytest.approx(0.0)
+
+
+def test_gate_crossing_requires_nose_forward_alignment() -> None:
+    env = DroneEnv(rendering=False, headless=True)
+    env.reset(seed=43)
+    hover = np.full(config.ACTION_SIZE, env.hover_command)
+    gate = env.course.target_gate
+    env.drone.body.position[:] = gate.center - gate.normal * 0.02
+    env.drone.body.linear_velocity[:] = gate.normal * 2.0
+    env.drone.body.orientation[:] = quaternion_from_euler(0.0, np.pi / 2.0, 0.0)
+
+    _, _, terminated, _, info = env.step(hover)
+
+    assert terminated
+    assert info["done_reason"] == "alignment_failure"
+    assert info["step_valid_crossings"] == 0
+    assert info["invalid_crossing_details"] == {"alignment@G1": 1}
+    env.close()
 
 
 def test_playback_checkpoint_prefers_best_and_falls_back_to_latest(tmp_path) -> None:

@@ -5,7 +5,7 @@ import pytest
 import torch
 
 import config
-from agent import CHECKPOINT_FORMAT_VERSION, PPOAgent, choose_device
+from agent import PPOAgent, choose_device
 from env import DroneEnv
 from train import (
     AdaptiveSegmentSampler,
@@ -354,7 +354,7 @@ def test_training_entrypoint_runs_a_tiny_episode(
     restored = PPOAgent(config.OBSERVATION_SIZE, config.ACTION_SIZE, restored_env.hover_command, "cpu")
     restored.load(tmp_path / "tiny.pt")
     checkpoint = torch.load(tmp_path / "tiny.pt", map_location="cpu", weights_only=False)
-    assert checkpoint["format_version"] == CHECKPOINT_FORMAT_VERSION
+    assert checkpoint["format_version"] == config.CHECKPOINT_FORMAT_VERSION
     assert (
         checkpoint["training_config"]["COURSE_ID"]
         == "s_loop_8_x2_large_gates_v1"

@@ -63,7 +63,7 @@ def scenarios() -> dict[str, Callable[[DroneEnv, int], np.ndarray]]:
         "hover": lambda env, step: env.drone.neutral_commands,
         "pitch": lambda env, step: np.array([0.65, 0.65, 0.35, 0.35, 0.5, 0.5]),
         "roll": lambda env, step: np.array([0.35, 0.65, 0.65, 0.35, 0.5, 0.5]),
-        "yaw": lambda env, step: np.array([0.5, 0.5, 0.5, 0.5, 0.75, 0.75]),
+        "yaw": lambda env, step: np.array([0.5, 0.5, 0.5, 0.5, 0.75, 0.25]),
     }
 
 

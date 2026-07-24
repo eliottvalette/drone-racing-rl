@@ -79,7 +79,7 @@ def racing_motor_action(
     observation: NDArray[np.floating],
     hover_command: float,
 ) -> NDArray[np.float32]:
-    """Return four direction-aware physical motor targets in ``[0, 1]``."""
+    """Return six direction-aware physical motor targets in ``[0, 1]``."""
     state = _validated_state(observation)
 
     local_velocity = state[18:21] * config.OBSERVATION_LINEAR_SPEED_SCALE
@@ -108,6 +108,10 @@ def racing_motor_action(
         config.TEACHER_ATTITUDE_GAIN * np.cross(np.array([0.0, 1.0, 0.0]), desired_up)
         - config.TEACHER_ANGULAR_VELOCITY_GAIN * local_angular_velocity
     )
+    desired_yaw_torque = (
+        desired_torque_body[1] + config.TEACHER_YAW_ALIGNMENT_GAIN * float(state[48])
+    )
+    desired_torque_body[1] = 0.0
 
     collective_ratio = (
         collective - hover_command
@@ -141,5 +145,31 @@ def racing_motor_action(
         ],
         dtype=np.float64,
     )
-    side_thrusters = np.full(2, 0.5, dtype=np.float64)
+    side_acceleration = float(
+        np.clip(
+            desired_acceleration[2],
+            -config.TEACHER_MAX_SIDE_ACCELERATION,
+            config.TEACHER_MAX_SIDE_ACCELERATION,
+        )
+    )
+    side_common = (
+        config.BODY_MASS
+        * side_acceleration
+        / (4.0 * config.MAX_SIDE_THRUST)
+    )
+    side_yaw = float(
+        np.clip(
+            desired_yaw_torque
+            / (4.0 * config.SIDE_THRUSTER_OFFSET * config.MAX_SIDE_THRUST),
+            -config.TEACHER_MAX_SIDE_YAW_COMMAND,
+            config.TEACHER_MAX_SIDE_YAW_COMMAND,
+        )
+    )
+    side_thrusters = np.array(
+        [
+            0.5 + side_common + side_yaw,
+            0.5 + side_common - side_yaw,
+        ],
+        dtype=np.float64,
+    )
     return np.clip(np.concatenate((motors, side_thrusters)), 0.0, 1.0).astype(np.float32)
